@@ -9,22 +9,33 @@
     Grip,
     Mic,
     MicOff,
+    Pencil,
     Pause,
     Phone,
     PhoneIncoming,
+    PhoneMissed,
     PhoneOff,
     PhoneOutgoing,
     Play,
+    Plus,
     RotateCcw,
     Users,
   } from "@lucide/svelte";
   import * as sip from "$lib/sip";
-  import type { AccountConfig, CallState, RegState, Settings, SipEvent } from "$lib/sip";
+  import type {
+    AccountConfig,
+    CallRecord,
+    CallState,
+    Contact,
+    RegState,
+    Settings,
+    SipEvent,
+  } from "$lib/sip";
+  import ContactDialog from "$lib/ContactDialog.svelte";
   import AccountDialog from "$lib/AccountDialog.svelte";
   import SettingsDialog from "$lib/SettingsDialog.svelte";
 
   type Tab = "keypad" | "recents" | "contacts";
-  type LogEntry = { remote: string; direction: "in" | "out"; at: Date };
 
   const TABS = [
     { id: "keypad", label: "Keypad", icon: Grip },
@@ -67,7 +78,12 @@
   let call = $state<{ id: number; state: CallState; remote: string } | null>(null);
   let activeSince = $state<number | null>(null);
   let now = $state(Date.now());
-  let logs = $state<LogEntry[]>([]);
+  // Finished calls, newest first. Recorded and saved by the core.
+  let logs = $state<CallRecord[]>([]);
+  let contacts = $state<Contact[]>([]);
+  let contactSearch = $state("");
+  /** Index into `contacts` being edited, "new" for a new one, or null. */
+  let editingContact = $state<number | "new" | null>(null);
   let dnd = $state(false);
   let autoAnswer = $state(false);
   let error = $state("");
@@ -81,6 +97,33 @@
     const s = Math.max(0, Math.floor((now - activeSince) / 1000));
     return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
   });
+
+  const contactNames = $derived(new Map(contacts.map((c) => [c.number, c.name])));
+  /** The contact's name if the number is known, otherwise the number. */
+  const nameFor = (number: string) => contactNames.get(number) ?? number;
+  const shownContacts = $derived.by(() => {
+    const query = contactSearch.trim().toLowerCase();
+    return contacts
+      .map((contact, index) => ({ contact, index }))
+      .filter(({ contact }) => `${contact.name} ${contact.number}`.toLowerCase().includes(query))
+      .sort((a, b) => a.contact.name.localeCompare(b.contact.name));
+  });
+
+  function formatWhen(startedAt: number) {
+    const date = new Date(startedAt);
+    const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const today = date.toDateString() === new Date().toDateString();
+    return today ? time : `${date.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+  }
+
+  function formatDuration(seconds: number) {
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  }
+
+  function callSummary(record: CallRecord) {
+    if (record.answered) return formatDuration(record.durationSecs);
+    return record.direction === "in" ? "Missed" : "No answer";
+  }
 
   $effect(() => {
     if (activeSince === null) return;
@@ -103,9 +146,6 @@
       }
       return;
     }
-    if (e.state === "incoming" && call?.id !== e.id) {
-      logs.unshift({ remote: e.remote, direction: "in", at: new Date() });
-    }
     if (e.state === "active" && activeSince === null) {
       activeSince = now = Date.now();
     }
@@ -116,15 +156,19 @@
   onMount(() => {
     if (!sip.inTauri) return;
     const unlisten = sip.onEvent(handleEvent);
+    const unlistenLog = sip.onCallLogged((record) => logs.unshift(record));
     // Register the saved account only once events can be received.
     unlisten.then(() => run(restore));
     return () => {
       unlisten.then((stop) => stop());
+      unlistenLog.then((stop) => stop());
     };
   });
 
   async function restore() {
     settings = await sip.settingsGet();
+    logs = await sip.callLogGet();
+    contacts = await sip.contactsGet();
     const saved = await sip.accountGet();
     if (saved) await register({ ...saved, password: "" });
   }
@@ -168,7 +212,7 @@
       return;
     }
     if (e.key === "Escape") showMenu = false;
-    if (showAccount || showSettings || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (showAccount || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
     const typing = e.target instanceof HTMLInputElement;
     if (e.key === "Enter") {
       // Also stops Enter from re-clicking whichever keypad button has focus.
@@ -194,7 +238,6 @@
     run(async () => {
       await sip.makeCall(target);
       lastDialed = target;
-      logs.unshift({ remote: target, direction: "out", at: new Date() });
       number = "";
     });
   }
@@ -218,6 +261,24 @@
 
   function toggleAlwaysOnTop() {
     if (settings) saveSettings({ ...settings, alwaysOnTop: !settings.alwaysOnTop });
+  }
+
+  function clearLog() {
+    logs = [];
+    run(() => sip.callLogClear());
+  }
+
+  function saveContacts(next: Contact[]) {
+    editingContact = null;
+    contacts = next;
+    run(() => sip.contactsSet(next));
+  }
+
+  function saveContact(contact: Contact) {
+    const index = editingContact;
+    saveContacts(
+      typeof index === "number" ? contacts.map((c, i) => (i === index ? contact : c)) : [...contacts, contact],
+    );
   }
 
   function toggleMute() {
@@ -278,7 +339,7 @@
     <section class="keypad">
       <div class="display">
         {#if call}
-          <div class="remote">{call.remote}</div>
+          <div class="remote">{nameFor(call.remote)}</div>
           <div class="state {call.state}">
             {CALL_LABEL[call.state]}{#if elapsed}<span class="timer">{elapsed}</span>{/if}
           </div>
@@ -359,21 +420,57 @@
     </section>
   {:else if tab === "recents"}
     <section class="list">
-      {#each logs as entry}
-        <button class="item" onclick={() => dial(entry.remote)} disabled={!!call} title="Call back">
-          <span class="badge" class:in={entry.direction === "in"}>
-            {#if entry.direction === "out"}<PhoneOutgoing size={14} />{:else}<PhoneIncoming size={14} />{/if}
+      {#if logs.length}
+        <div class="toolbar">
+          <span>{logs.length} {logs.length === 1 ? "call" : "calls"}</span>
+          <button onclick={clearLog}>Clear</button>
+        </div>
+      {/if}
+      {#each logs as record}
+        {@const missed = !record.answered && record.direction === "in"}
+        <button class="item" onclick={() => dial(record.remote)} disabled={!!call} title="Call back">
+          <span class="badge" class:in={record.direction === "in" && !missed} class:missed>
+            {#if missed}
+              <PhoneMissed size={14} />
+            {:else if record.direction === "out"}
+              <PhoneOutgoing size={14} />
+            {:else}
+              <PhoneIncoming size={14} />
+            {/if}
           </span>
-          <span class="who">{entry.remote}</span>
-          <time>{entry.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+          <span class="who">
+            <span class="title" class:missed>{nameFor(record.remote)}</span>
+            <span class="sub">{callSummary(record)}</span>
+          </span>
+          <time>{formatWhen(record.startedAt)}</time>
         </button>
       {:else}
-        <div class="empty"><Clock size={26} /><p>No calls yet this session</p></div>
+        <div class="empty"><Clock size={26} /><p>No calls yet</p></div>
       {/each}
     </section>
   {:else}
     <section class="list">
-      <div class="empty"><Users size={26} /><p>Contacts are not implemented yet</p></div>
+      <div class="toolbar">
+        <input bind:value={contactSearch} placeholder="Search contacts" aria-label="Search contacts" spellcheck="false" />
+        <button class="add" title="New contact" onclick={() => (editingContact = "new")}><Plus size={16} /></button>
+      </div>
+      {#each shownContacts as { contact, index }}
+        <div class="item">
+          <button class="open" onclick={() => dial(contact.number)} disabled={!!call} title="Call">
+            <span class="badge in">{contact.name.charAt(0).toUpperCase()}</span>
+            <span class="who">
+              <span class="title">{contact.name}</span>
+              <span class="sub">{contact.number}</span>
+            </span>
+          </button>
+          <button class="edit" title="Edit" onclick={() => (editingContact = index)}><Pencil size={14} /></button>
+        </div>
+      {:else}
+        <div class="empty">
+          <Users size={26} />
+          <p>{contacts.length ? "No matching contacts" : "No contacts yet"}</p>
+        </div>
+      {/each}
     </section>
   {/if}
 
@@ -393,6 +490,14 @@
     onsave={saveAccount}
     onremove={removeAccount}
     onclose={() => (showAccount = false)}
+  />
+{/if}
+{#if editingContact !== null}
+  <ContactDialog
+    initial={typeof editingContact === "number" ? contacts[editingContact] : null}
+    onsave={saveContact}
+    onremove={() => saveContacts(contacts.filter((_, i) => i !== editingContact))}
+    onclose={() => (editingContact = null)}
   />
 {/if}
 {#if showSettings && settings}
@@ -711,19 +816,72 @@
   }
 
   .list {
+    display: flex;
+    flex-direction: column;
     padding: 4px 8px;
     overflow-y: auto;
   }
-  .item {
-    width: 100%;
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 2px 6px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .toolbar input {
+    flex: 1;
+    min-width: 0;
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    outline-color: var(--accent);
+    user-select: text;
+  }
+  .toolbar button {
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+  }
+  .toolbar .add {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: #fff;
+    background: var(--brand-gradient);
+    border: none;
+  }
+  .item,
+  .item .open {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 8px 6px;
     text-align: left;
     background: none;
     border: none;
+  }
+  .item {
+    width: 100%;
+    padding: 7px 6px;
     border-radius: 10px;
+  }
+  .item .open {
+    flex: 1;
+    min-width: 0;
+    padding: 0;
   }
   .item:hover:not(:disabled) {
     background: var(--surface);
@@ -734,6 +892,8 @@
     height: 30px;
     display: grid;
     place-items: center;
+    font-size: 12px;
+    font-weight: 700;
     color: var(--muted);
     background: var(--key-press);
     border-radius: 50%;
@@ -742,20 +902,54 @@
     color: var(--accent-deep);
     background: var(--accent-soft);
   }
+  .badge.missed {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+  }
   .who {
     flex: 1;
+    min-width: 0;
+    display: grid;
+  }
+  .title,
+  .sub {
     overflow: hidden;
-    font-size: 13px;
-    font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .title.missed {
+    color: var(--danger);
+  }
+  .sub,
   .item time {
     font-size: 11px;
     color: var(--muted);
   }
+  .item time {
+    flex: none;
+  }
+  .edit {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: var(--muted);
+    background: none;
+    border: none;
+    border-radius: 8px;
+  }
+  .edit:hover {
+    color: var(--text);
+    background: var(--key-press);
+  }
   .empty {
-    height: 100%;
+    flex: 1;
     display: flex;
     flex-direction: column;
     align-items: center;

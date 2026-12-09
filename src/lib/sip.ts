@@ -61,3 +61,26 @@ export const audioDevices = () => invoke<AudioDevice[]>("audio_devices");
 export const settingsGet = () => invoke<Settings>("settings_get");
 export const settingsSet = (settings: Settings) => invoke<void>("settings_set", { settings });
 export const exitApp = () => invoke<void>("exit_app");
+
+export interface CallRecord {
+  remote: string;
+  direction: "in" | "out";
+  /** Unix time in milliseconds. */
+  startedAt: number;
+  /** False for a missed incoming call or an unanswered outgoing one. */
+  answered: boolean;
+  durationSecs: number;
+}
+
+export interface Contact {
+  name: string;
+  /** A number, or a full SIP address. */
+  number: string;
+}
+
+export const callLogGet = () => invoke<CallRecord[]>("call_log_get");
+export const callLogClear = () => invoke<void>("call_log_clear");
+export const onCallLogged = (handler: (record: CallRecord) => void): Promise<UnlistenFn> =>
+  listen<CallRecord>("call-logged", (e) => handler(e.payload));
+export const contactsGet = () => invoke<Contact[]>("contacts_get");
+export const contactsSet = (contacts: Contact[]) => invoke<void>("contacts_set", { contacts });

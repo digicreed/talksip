@@ -6,9 +6,12 @@ use std::sync::atomic::Ordering;
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
+use crate::history::CallRecord;
 use crate::sip::{AccountConfig, AudioDevice, CallId, SipEngine, SipResult};
 use crate::state::AppState;
-use crate::storage::{self, ACCOUNT_FILE, SETTINGS_FILE, Settings};
+use crate::storage::{
+    self, ACCOUNT_FILE, CALL_LOG_FILE, CONTACTS_FILE, Contact, SETTINGS_FILE, Settings,
+};
 
 fn engine<'a>(state: &'a State<'_, AppState>) -> SipResult<MutexGuard<'a, Box<dyn SipEngine>>> {
     state
@@ -157,6 +160,28 @@ pub fn settings_set(
 
     let muted = state.muted.load(Ordering::Relaxed);
     apply_audio(engine(&state)?.as_mut(), &settings, muted)
+}
+
+/// Finished calls, newest first.
+#[tauri::command]
+pub fn call_log_get(app: AppHandle) -> Vec<CallRecord> {
+    storage::load(&app, CALL_LOG_FILE).unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn call_log_clear(app: AppHandle) -> SipResult<()> {
+    storage::remove(&app, CALL_LOG_FILE)
+}
+
+#[tauri::command]
+pub fn contacts_get(app: AppHandle) -> Vec<Contact> {
+    storage::load(&app, CONTACTS_FILE).unwrap_or_default()
+}
+
+/// Replaces the whole contact list.
+#[tauri::command]
+pub fn contacts_set(app: AppHandle, contacts: Vec<Contact>) -> SipResult<()> {
+    storage::save(&app, CONTACTS_FILE, &contacts)
 }
 
 #[tauri::command]

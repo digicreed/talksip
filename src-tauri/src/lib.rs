@@ -1,21 +1,25 @@
 mod commands;
+mod history;
 mod sip;
 mod state;
 mod storage;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
+use history::{CallRecord, CallTracker, MAX_RECORDS};
 use sip::{CallState, EventSink, SipEngine, SipEvent};
 use state::AppState;
-use storage::{SETTINGS_FILE, Settings};
+use storage::{CALL_LOG_FILE, SETTINGS_FILE, Settings};
 
 /// Name of the event the UI listens on for registration and call updates.
 const SIP_EVENT: &str = "sip-event";
+/// Tells the UI a call was added to the log; the payload is the new record.
+const CALL_LOGGED_EVENT: &str = "call-logged";
 /// Passed by the autostart entry so a login launch starts in the tray.
 const MINIMIZED_ARG: &str = "--minimized";
 
@@ -27,6 +31,17 @@ fn create_engine(sink: EventSink) -> sip::SipResult<Box<dyn SipEngine>> {
 #[cfg(not(has_pjsip))]
 fn create_engine(sink: EventSink) -> sip::SipResult<Box<dyn SipEngine>> {
     Ok(Box::new(sip::mock::MockEngine::new(sink)))
+}
+
+/// Adds a finished call to the saved log and tells the UI.
+fn log_call(app: &AppHandle, record: CallRecord) {
+    let mut log: Vec<CallRecord> = storage::load(app, CALL_LOG_FILE).unwrap_or_default();
+    log.insert(0, record.clone());
+    log.truncate(MAX_RECORDS);
+    if let Err(e) = storage::save(app, CALL_LOG_FILE, &log) {
+        eprintln!("could not save the call log: {e}");
+    }
+    let _ = app.emit(CALL_LOGGED_EVENT, record);
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -81,7 +96,12 @@ pub fn run() {
         ))
         .setup(|app| {
             let handle = app.handle().clone();
+            let tracker = Mutex::new(CallTracker::default());
             let sink: EventSink = Arc::new(move |event| {
+                let finished = tracker.lock().ok().and_then(|mut t| t.on_event(&event));
+                if let Some(record) = finished {
+                    log_call(&handle, record);
+                }
                 // Bring the dialer forward so an incoming call can be answered.
                 if let SipEvent::Call {
                     state: CallState::Incoming,
@@ -133,6 +153,10 @@ pub fn run() {
             commands::audio_devices,
             commands::settings_get,
             commands::settings_set,
+            commands::call_log_get,
+            commands::call_log_clear,
+            commands::contacts_get,
+            commands::contacts_set,
             commands::exit_app,
         ])
         .build(tauri::generate_context!())

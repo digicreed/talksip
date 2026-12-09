@@ -15,6 +15,8 @@ use crate::sip::SipResult;
 
 pub const ACCOUNT_FILE: &str = "account.json";
 pub const SETTINGS_FILE: &str = "settings.json";
+pub const CALL_LOG_FILE: &str = "call-log.json";
+pub const CONTACTS_FILE: &str = "contacts.json";
 
 const CREDENTIAL_SERVICE: &str = "Talk SIP";
 
@@ -30,6 +32,13 @@ pub struct Settings {
     pub always_on_top: bool,
     /// Mirrors the OS autostart entry rather than the saved file.
     pub run_at_startup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Contact {
+    pub name: String,
+    /// A number, or a full SIP address such as `alice@example.com`.
+    pub number: String,
 }
 
 impl Default for Settings {
