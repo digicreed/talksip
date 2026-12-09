@@ -17,6 +17,19 @@ A lightweight, open-source SIP softphone for the desktop, by Talkloop.
 > and comes to the front when a call arrives. Not there yet: an installer,
 > video, and the rest of the checklist below.
 
+## Installer
+
+`scriptselease.ps1` builds a per-user Windows installer (no administrator
+rights needed) into `src-tauri	argeteleaseundle
+sis` and prints its
+SHA-256. Build PJSIP first with `scriptsuild-pjsip.ps1`. Pass `-Version
+1.2.3` to set the version everywhere before building.
+
+The installer is not signed with a purchased certificate, so Windows shows
+an "unknown publisher" prompt the first time it runs; choose "More info",
+then "Run anyway". Passing `-Thumbprint` signs it with a certificate from
+your certificate store.
+
 ## Stack
 
 - **Shell:** [Tauri 2](https://tauri.app) (Rust + system WebView2)
@@ -61,7 +74,7 @@ and set `TALKSIP_TEST_TLS_PORT=5061`. Without it, the build prints a warning and
 3. ~~Persistent call log and contacts~~ (done; stored as JSON files)
 4. ~~Hold, transfer, conference, recording, DND, auto-answer~~ (done)
 5. ~~TLS verification, SRTP, STUN/ICE, codec selection~~ (done; interop testing against real PBXs still open)
-6. Signed installer and auto-update
+6. ~~Windows installer~~ (done, unsigned); auto-update
 7. Audio quality and parity: ~~Opus, WASAPI devices, call waiting, custom
    ringtone, voicemail indicator, presence, import/export, separate ring
    device, shortcut buttons~~ (done)
