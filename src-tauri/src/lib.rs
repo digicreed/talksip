@@ -1,6 +1,7 @@
 mod commands;
 mod history;
 mod links;
+mod net;
 mod sip;
 mod state;
 mod storage;
@@ -229,6 +230,7 @@ pub fn run() {
             commands::export_data,
             commands::import_data,
             commands::exit_app,
+            net::net_probe,
             update::app_version,
             update::update_check,
             update::update_install,

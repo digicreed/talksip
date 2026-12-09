@@ -82,8 +82,10 @@ button:disabled {
   max-height: 100%;
   padding: 14px 16px;
   display: grid;
+  /* Long addresses shorten instead of widening the sheet. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
-  overflow-y: auto;
+  overflow: hidden auto;
   background: var(--surface);
   border-top: 1px solid var(--border);
   border-radius: 18px 18px 0 0;
@@ -346,4 +348,23 @@ button:disabled {
 }
 .presence.online {
   background: var(--accent);
+}
+
+/* Status light: connection and account state. */
+.led {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  background: var(--muted);
+  border-radius: 50%;
+}
+.led.good {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.led.fair {
+  background: var(--warn);
+}
+.led.bad {
+  background: var(--danger);
 }

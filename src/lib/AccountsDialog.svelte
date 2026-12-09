@@ -27,6 +27,8 @@
     registered: "Online",
     failed: "Failed",
   };
+  const LED: Record<RegState, string> = { unregistered: "unknown", registering: "fair", registered: "good", failed: "bad" };
+  const several = $derived(accounts.length > 1);
 </script>
 
 <svelte:window onkeydown={(e) => e.key === "Escape" && onclose()} />
@@ -34,20 +36,30 @@
 <div class="backdrop">
   <div class="sheet" role="dialog" aria-label="Accounts">
     <h2>Accounts</h2>
-    <p>All accounts receive calls. The selected one places calls and sends messages.</p>
+    <p>
+      {several
+        ? "Every account receives calls. The selected one places calls and sends messages."
+        : "This account places and receives your calls."}
+    </p>
     <ul>
       {#each accounts as account, index (aorOf(account))}
         {@const aor = aorOf(account)}
         {@const state = regs[aor]?.state ?? "unregistered"}
-        <li>
-          <label title="Use for outgoing calls">
-            <input type="radio" name="outgoing" checked={index === 0} onchange={() => onselect(account)} />
+        {@const reason = state === "failed" ? regs[aor]?.reason : null}
+        <li class:selected={several && index === 0}>
+          <label title={several ? "Use for outgoing calls" : ""}>
+            {#if several}
+              <input type="radio" name="outgoing" checked={index === 0} onchange={() => onselect(account)} />
+            {/if}
             <span class="who">
               <span class="title">{account.displayName.trim() || account.username}</span>
-              <span class="sub">{aor}</span>
+              <span class="sub" title={aor}>{aor}</span>
+              <span class="status {state}" title={reason ?? ""}>
+                <i class="led {LED[state]}"></i>
+                <span>{STATE[state]}{#if reason}{" · "}{reason}{:else if several && index === 0}{" · Outgoing"}{/if}</span>
+              </span>
             </span>
           </label>
-          <span class="status {state}" title={regs[aor]?.reason ?? ""}>{STATE[state]}</span>
           <button type="button" class="edit" title="Edit account" onclick={() => onedit(account)}>
             <Pencil size={14} />
           </button>
@@ -65,26 +77,32 @@
 
 <style>
   ul {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
+    display: grid;
+    gap: 6px;
     padding: 0;
     margin: 0;
     list-style: none;
   }
   li {
     display: flex;
-    gap: 8px;
+    gap: 6px;
     align-items: center;
-    padding: 6px 0;
+    padding: 9px 6px 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  li.selected {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   }
   li label {
     display: flex;
     flex: 1;
-    flex-direction: row;
     gap: 10px;
     align-items: center;
     min-width: 0;
+  }
+  li label:has(input) {
     cursor: pointer;
   }
   li input {
@@ -93,55 +111,42 @@
     height: 16px;
     margin: 0;
   }
-  .who {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
+  .title {
+    font-size: 13.5px;
+    color: var(--text);
   }
-  .title,
   .sub {
+    font-weight: 400;
+  }
+  .status {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    min-width: 0;
+    margin-top: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .status span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .title {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--text);
-  }
-  .sub {
-    font-size: 12px;
-    font-weight: 400;
-    color: var(--muted);
-  }
-  .status {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--muted);
-  }
   .status.registered {
     color: var(--accent);
   }
+  .status.registering {
+    color: var(--warn);
+  }
   .status.failed {
     color: var(--danger);
-  }
-  .edit {
-    display: grid;
-    place-items: center;
-    width: 28px;
-    height: 28px;
-    color: var(--muted);
-    background: none;
-    border: none;
-    border-radius: 50%;
-  }
-  .edit:hover {
-    color: var(--text);
-    background: var(--key-press);
   }
   .actions .ghost {
     display: inline-flex;
     gap: 4px;
     align-items: center;
+    justify-content: center;
+    white-space: nowrap;
   }
 </style>

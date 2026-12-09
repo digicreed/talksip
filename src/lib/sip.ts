@@ -100,6 +100,16 @@ export interface UpdateInfo {
   version: string;
   notes: string | null;
 }
+
+export interface NetStatus {
+  /** Whether the internet answers at all, and how fast. */
+  internet: { reachable: boolean; ms: number | null };
+  /** The same for each saved account's server. */
+  services: { account: string; server: string; resolved: boolean; reachable: boolean; ms: number | null }[];
+}
+/** Checks the internet and each account's server once. */
+export const netProbe = () => invoke<NetStatus>("net_probe");
+
 export const appVersion = () => invoke<string>("app_version");
 /** The newer version on offer, or null when up to date. */
 export const updateCheck = () => invoke<UpdateInfo | null>("update_check");

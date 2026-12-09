@@ -24,6 +24,8 @@
     Users,
   } from "@lucide/svelte";
   import * as sip from "$lib/sip";
+  import * as net from "$lib/net";
+  import type { Sample } from "$lib/net";
   import type {
     AccountConfig,
     CallRecord,
@@ -35,6 +37,7 @@
     Settings,
     SipEvent,
   } from "$lib/sip";
+  import ConnectionDialog from "$lib/ConnectionDialog.svelte";
   import ContactDialog from "$lib/ContactDialog.svelte";
   import Chats from "$lib/Chats.svelte";
   import AccountDialog from "$lib/AccountDialog.svelte";
@@ -130,6 +133,49 @@
   let updating = $state(false);
   /** The account being edited, null for a new one, undefined when closed. */
   let editingAccount = $state<AccountConfig | null | undefined>(undefined);
+
+  // Connection checks: recent results for the internet and for each account's server.
+  let netHistory = $state<{ internet: Sample[]; services: Record<string, Sample[]> }>({ internet: [], services: {} });
+  let netServers = $state<Record<string, { server: string; resolved: boolean }>>({});
+  let netChecking = $state(false);
+  let showConnection = $state(false);
+  const internet = $derived(net.internetSummary(netHistory.internet));
+  const services = $derived(
+    accounts.map((a) => {
+      const aor = sip.aorOf(a);
+      const history = netHistory.services[aor] ?? [];
+      return {
+        name: labelOf(a),
+        server: netServers[aor]?.server ?? a.domain,
+        reason: regs[aor]?.reason ?? null,
+        history,
+        summary: net.serviceSummary(regs[aor]?.state ?? "unregistered", history, netServers[aor]?.resolved ?? true, internet.level),
+      };
+    }),
+  );
+  const service = $derived(net.worst(services)?.summary ?? null);
+  const netVerdict = $derived(net.verdict(internet, services));
+
+  async function checkConnection() {
+    if (netChecking) return;
+    netChecking = true;
+    try {
+      const wasOffline = internet.level === "bad";
+      const status = await sip.netProbe();
+      netHistory.internet = net.push(netHistory.internet, { ok: status.internet.reachable, ms: status.internet.ms });
+      for (const s of status.services) {
+        netHistory.services[s.account] = net.push(netHistory.services[s.account], { ok: s.reachable, ms: s.ms });
+        netServers[s.account] = { server: s.server, resolved: s.resolved };
+      }
+      // Back online: sign in again straight away instead of waiting for the next retry.
+      const signedOut = accounts.some((a) => regs[sip.aorOf(a)]?.state !== "registered");
+      if (wasOffline && status.internet.reachable && signedOut && !calls.length) await registerAll();
+    } catch {
+      // A failed check says nothing; the next one will.
+    } finally {
+      netChecking = false;
+    }
+  }
 
   const voicemailLabel = $derived.by(() => {
     const boxes = accounts.map((a) => voicemail[sip.aorOf(a)]).filter((v) => v?.waiting);
@@ -260,7 +306,10 @@
     const unlistenDial = sip.onDialRequest(prefill);
     // Register the saved account only once events can be received.
     unlisten.then(() => run(restore));
+    checkConnection();
+    const netTimer = setInterval(checkConnection, net.INTERVAL * 1000);
     return () => {
+      clearInterval(netTimer);
       unlisten.then((stop) => stop());
       unlistenLog.then((stop) => stop());
       unlistenChat.then((stop) => stop());
@@ -382,7 +431,7 @@
       showMenu = false;
       cancelEntry();
     }
-    if (showAccounts || showShortcuts || editingAccount !== undefined || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (showConnection || showAccounts || showShortcuts || editingAccount !== undefined || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
     const typing = e.target instanceof HTMLInputElement;
     if (e.key === "Enter") {
       // Also stops Enter from re-clicking whichever keypad button has focus.
@@ -632,6 +681,12 @@
     {/if}
   </header>
 
+  {#if sip.inTauri && !ringing}
+    <button class="net" title={netVerdict} onclick={() => (showConnection = true)}>
+      <span><i class="led {internet.level}"></i>Internet <b class={internet.level}>{internet.label}</b>{#if internet.ms !== null && internet.label !== "Unstable"}<small>{internet.ms} ms</small>{/if}</span>
+      <span><i class="led {service?.level ?? 'unknown'}"></i>Service <b class={service?.level ?? "unknown"}>{service?.label ?? "No account"}</b></span>
+    </button>
+  {/if}
   {#if update && !calls.length}
     <div class="update">
       <span>{updating ? `Installing ${update.version}…` : `Version ${update.version} is available`}</span>
@@ -877,6 +932,16 @@
   </nav>
 </main>
 
+{#if showConnection}
+  <ConnectionDialog
+    verdict={netVerdict}
+    internet={{ summary: internet, history: netHistory.internet }}
+    {services}
+    checking={netChecking}
+    oncheck={checkConnection}
+    onclose={() => (showConnection = false)}
+  />
+{/if}
 {#if showShortcuts && settings}
   <ShortcutsDialog initial={settings.shortcuts} onsave={saveShortcuts} onclose={() => (showShortcuts = false)} />
 {/if}
@@ -1251,6 +1316,49 @@
     transform: scale(0.98);
   }
 
+  .net {
+    display: grid;
+    flex: none;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 4px 8px;
+    margin: 0 14px 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+  }
+  .net:hover {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  }
+  .net span {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .net b {
+    overflow: hidden;
+    font-weight: 700;
+    color: var(--text);
+    text-overflow: ellipsis;
+  }
+  .net b.fair {
+    color: var(--warn);
+  }
+  .net b.bad {
+    color: var(--danger);
+  }
+  .net small {
+    font-size: 10px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
   .update {
     display: flex;
     flex: none;
