@@ -36,6 +36,11 @@ an "unknown publisher" prompt the first time it runs; choose "More info",
 then "Run anyway". Passing `-Thumbprint` signs it with a certificate from
 your certificate store.
 
+The [Release build](.github/workflows/release.yml) workflow builds the same
+installer on GitHub's machines, for version tags and on request. It is the
+route to a trusted signature: see the
+[code signing policy](docs/CODE_SIGNING_POLICY.md).
+
 ## Stack
 
 - **Shell:** [Tauri 2](https://tauri.app) (Rust + system WebView2)

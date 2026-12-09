@@ -1,0 +1,93 @@
+name: Release build
+
+# Builds the Windows installer from source on a GitHub-hosted machine, so
+# anyone can see exactly what went into it. Runs for version tags and on
+# request. When code signing is configured (see docs/CODE_SIGNING_POLICY.md)
+# the installer is also sent for signing.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: release
+
+      # PJSIP and Opus are pinned in the script; rebuilt only when it changes.
+      - name: Restore PJSIP
+        id: pjsip
+        uses: actions/cache@v4
+        with:
+          path: third_party/pjsip-install
+          key: pjsip-${{ runner.os }}-${{ hashFiles('scripts/build-pjsip.ps1') }}
+      - name: Build PJSIP
+        if: steps.pjsip.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: scripts/build-pjsip.ps1
+
+      - run: npm ci
+
+      # Update signatures are added afterwards, over the finished installer,
+      # with a key that is never uploaded here.
+      - name: Build installer
+        shell: pwsh
+        run: |
+          if (-not (Test-Path third_party/pjsip-install/lib/pkgconfig/libpjproject.pc)) { throw 'PJSIP is missing; refusing to package the mock engine' }
+          $config = Join-Path $env:RUNNER_TEMP 'release.conf.json'
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content $config -Encoding ascii
+          npm run tauri build -- --config $config
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $built = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $built) { throw 'No installer was produced' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          $name = "TalkSIP_${version}_x64-setup.exe"
+          Copy-Item $built.FullName (Join-Path out $name)
+          "SHA-256 $((Get-FileHash (Join-Path out $name)).Hash.ToLower())  $name" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload unsigned installer
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-unsigned
+          path: out/*.exe
+          if-no-files-found: error
+
+      # Skipped until the project's signing account exists.
+      - name: Sign installer
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: talksip
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Upload signed installer
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-signed
+          path: signed/*.exe
+          if-no-files-found: error
