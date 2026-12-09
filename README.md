@@ -63,8 +63,8 @@ and set `TALKSIP_TEST_TLS_PORT=5061`. Without it, the build prints a warning and
 5. ~~TLS verification, SRTP, STUN/ICE, codec selection~~ (done; interop testing against real PBXs still open)
 6. Signed installer and auto-update
 7. Audio quality and parity: ~~Opus, WASAPI devices, call waiting, custom
-   ringtone, voicemail indicator, presence, import/export~~ (done);
-   separate ring device, shortcuts editor
+   ringtone, voicemail indicator, presence, import/export, separate ring
+   device, shortcut buttons~~ (done)
 8. Beyond audio: ~~text messaging, click-to-call (`tel:`/`sip:` links),
    multiple accounts~~ (done); video
 

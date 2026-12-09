@@ -29,6 +29,7 @@ pub fn apply_audio(engine: &mut dyn SipEngine, settings: &Settings, muted: bool)
     let mic = if muted { 0.0 } else { settings.mic_volume };
     engine.set_levels(mic, settings.speaker_volume);
     engine.set_ringtone(settings.ringtone.as_deref().map(std::path::Path::new))?;
+    engine.set_ring_device(settings.ring_device.as_deref())?;
     engine.set_audio_devices(
         settings.mic_device.as_deref(),
         settings.speaker_device.as_deref(),

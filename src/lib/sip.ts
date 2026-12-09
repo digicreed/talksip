@@ -57,6 +57,8 @@ export interface Settings {
   /** Device names; null is the system default. */
   micDevice: string | null;
   speakerDevice: string | null;
+  /** Output that incoming calls ring on; null rings on the speaker device. */
+  ringDevice: string | null;
   /** 1 is unchanged; the sliders offer 0 to 2. */
   micVolume: number;
   speakerVolume: number;
@@ -75,6 +77,15 @@ export interface Settings {
   presence: boolean;
   /** Open tel: and sip: links with Talk SIP. */
   handleLinks: boolean;
+  /** One-click buttons shown on the keypad. */
+  shortcuts: Shortcut[];
+}
+
+export interface Shortcut {
+  label: string;
+  /** A number or address; for "dtmf", the tones to send. */
+  number: string;
+  action: "call" | "transfer" | "dtmf";
 }
 
 export interface ImportSummary {

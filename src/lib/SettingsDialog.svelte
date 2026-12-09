@@ -106,6 +106,15 @@
       </select>
     </label>
     <label>
+      Ring on
+      <select bind:value={settings.ringDevice}>
+        <option value={null}>Same as speaker</option>
+        {#each outputs as device}
+          <option value={device.name}>{device.name}</option>
+        {/each}
+      </select>
+    </label>
+    <label>
       <span class="row">Speaker level <output>{percent(settings.speakerVolume)}</output></span>
       <input type="range" min="0" max="2" step="0.05" bind:value={settings.speakerVolume} />
     </label>

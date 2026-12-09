@@ -42,6 +42,13 @@ static ts_tone g_waiting = {NULL, PJSUA_INVALID_ID, PJ_FALSE};
 /* Optional WAV file that replaces g_ring. */
 static pjsua_player_id g_ring_player = PJSUA_INVALID_ID;
 static pj_bool_t g_ring_player_on;
+/* Separate ring device: its own sound port, open only while ringing, fed
+ * by its own copy of the ring so the call audio bridge is not involved. */
+static int g_ring_dev = -1;
+static char g_ring_path[520];
+static pj_pool_t *g_ringdev_pool;
+static pjmedia_snd_port *g_ringdev_snd;
+static pjmedia_port *g_ringdev_src;
 
 /* pjlib requires every thread that calls it to be registered first. */
 static void ensure_thread(void)
@@ -126,10 +133,78 @@ static void tone_destroy(ts_tone *tone)
     tone->slot = PJSUA_INVALID_ID;
 }
 
+static void ringdev_stop(void)
+{
+    if (g_ringdev_snd) {
+        pjmedia_snd_port_disconnect(g_ringdev_snd);
+        pjmedia_snd_port_destroy(g_ringdev_snd);
+        g_ringdev_snd = NULL;
+    }
+    if (g_ringdev_src) {
+        pjmedia_port_destroy(g_ringdev_src);
+        g_ringdev_src = NULL;
+    }
+    if (g_ringdev_pool) {
+        pj_pool_release(g_ringdev_pool);
+        g_ringdev_pool = NULL;
+    }
+}
+
+/* Rings on the separate device. False if it cannot be opened, in which case
+ * the caller rings on the call audio device instead. */
+static pj_bool_t ringdev_start(void)
+{
+    pj_status_t status;
+
+    if (g_ringdev_snd)
+        return PJ_TRUE;
+    g_ringdev_pool = pjsua_pool_create("ringdev", 4000, 4000);
+    if (!g_ringdev_pool)
+        return PJ_FALSE;
+
+    if (g_ring_path[0]) {
+        status = pjmedia_wav_player_port_create(g_ringdev_pool, g_ring_path, 20,
+                                                0, 0, &g_ringdev_src);
+    } else {
+        status = pjmedia_tonegen_create2(g_ringdev_pool, NULL, 16000, 1, 320, 16,
+                                         PJMEDIA_TONEGEN_LOOP, &g_ringdev_src);
+        if (status == PJ_SUCCESS) {
+            /* Same pattern as g_ring. */
+            pjmedia_tone_desc desc[3];
+            unsigned i;
+
+            pj_bzero(desc, sizeof(desc));
+            for (i = 0; i < 3; ++i) {
+                desc[i].freq1 = 800;
+                desc[i].freq2 = 640;
+                desc[i].on_msec = 200;
+                desc[i].off_msec = 100;
+            }
+            desc[2].off_msec = 3000;
+            pjmedia_tonegen_play(g_ringdev_src, 3, desc, PJMEDIA_TONEGEN_LOOP);
+        }
+    }
+    if (status == PJ_SUCCESS)
+        status = pjmedia_snd_port_create_player(
+            g_ringdev_pool, g_ring_dev, PJMEDIA_PIA_SRATE(&g_ringdev_src->info),
+            PJMEDIA_PIA_CCNT(&g_ringdev_src->info),
+            PJMEDIA_PIA_SPF(&g_ringdev_src->info), 16, 0, &g_ringdev_snd);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_snd_port_connect(g_ringdev_snd, g_ringdev_src);
+    if (status != PJ_SUCCESS) {
+        ringdev_stop();
+        return PJ_FALSE;
+    }
+    return PJ_TRUE;
+}
+
 static void ring_start(pj_bool_t in_call)
 {
     if (in_call) {
+        /* Already talking: a quiet beep in the ear, not a ring in the room. */
         tone_start(&g_waiting);
+    } else if (g_ring_dev >= 0 && ringdev_start()) {
+        /* Ringing on its own device. */
     } else if (g_ring_player != PJSUA_INVALID_ID) {
         if (!g_ring_player_on) {
             g_ring_player_on = PJ_TRUE;
@@ -143,6 +218,7 @@ static void ring_start(pj_bool_t in_call)
 
 static void ring_stop(void)
 {
+    ringdev_stop();
     tone_stop(&g_ring);
     tone_stop(&g_waiting);
     if (g_ring_player_on) {
@@ -645,6 +721,8 @@ on_error:
     pjsua_destroy();
     g_udp = g_local_acc = PJSUA_INVALID_ID;
     forget_accounts();
+    g_ring_dev = -1;
+    g_ring_path[0] = '\0';
     g_cb = NULL;
     return status;
 }
@@ -674,6 +752,8 @@ void ts_shutdown(void)
     g_has_tls = PJ_FALSE;
     g_udp = g_local_acc = PJSUA_INVALID_ID;
     forget_accounts();
+    g_ring_dev = -1;
+    g_ring_path[0] = '\0';
 }
 
 int ts_local_port(void)
@@ -1003,7 +1083,30 @@ int ts_set_ringtone(const char *path)
     if (g_ring_player != PJSUA_INVALID_ID)
         pjsua_player_destroy(g_ring_player);
     g_ring_player = player;
+    /* The separate ring device opens the file itself. */
+    pj_ansi_strxcpy(g_ring_path, file.slen < (pj_ssize_t)sizeof(g_ring_path) ? path : "",
+                    sizeof(g_ring_path));
     return PJ_SUCCESS;
+}
+
+int ts_set_ring_device(int playback)
+{
+    pjmedia_aud_dev_info info;
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    if (playback >= 0 && (pjmedia_aud_dev_get_info(playback, &info) != PJ_SUCCESS ||
+                          info.output_count == 0))
+        return PJ_EINVAL;
+    ring_stop();
+    g_ring_dev = playback < 0 ? -1 : playback;
+    return PJ_SUCCESS;
+}
+
+int ts_ring_device_active(void)
+{
+    return g_ringdev_snd != NULL;
 }
 
 int ts_set_stun(const char *server)

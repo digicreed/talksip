@@ -34,6 +34,8 @@ pub struct Settings {
     /// Device names as reported by the engine; `None` is the system default.
     pub mic_device: Option<String>,
     pub speaker_device: Option<String>,
+    /// Output that incoming calls ring on; `None` uses the speaker device.
+    pub ring_device: Option<String>,
     /// 1.0 is unchanged; the UI offers 0.0 to 2.0.
     pub mic_volume: f32,
     pub speaker_volume: f32,
@@ -54,6 +56,24 @@ pub struct Settings {
     pub presence: bool,
     /// Open `tel:` and `sip:` links. Mirrors the registry, not the file.
     pub handle_links: bool,
+    /// One-click buttons shown on the keypad.
+    pub shortcuts: Vec<Shortcut>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Shortcut {
+    pub label: String,
+    /// A number or address; for `Dtmf`, the tones to send.
+    pub number: String,
+    pub action: ShortcutAction,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShortcutAction {
+    Call,
+    Transfer,
+    Dtmf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +122,7 @@ impl Default for Settings {
         Self {
             mic_device: None,
             speaker_device: None,
+            ring_device: None,
             mic_volume: 1.0,
             speaker_volume: 1.0,
             always_on_top: false,
@@ -113,6 +134,7 @@ impl Default for Settings {
             ringtone: None,
             presence: false,
             handle_links: false,
+            shortcuts: Vec::new(),
         }
     }
 }

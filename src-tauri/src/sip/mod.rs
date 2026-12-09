@@ -246,6 +246,11 @@ pub trait SipEngine: Send {
     fn set_audio_devices(&mut self, _input: Option<&str>, _output: Option<&str>) -> SipResult<()> {
         Ok(())
     }
+    /// Output device that incoming calls ring on; `None` rings on the call
+    /// audio device.
+    fn set_ring_device(&mut self, _output: Option<&str>) -> SipResult<()> {
+        Ok(())
+    }
     /// 1.0 is unchanged; a mic level of 0.0 mutes.
     fn set_levels(&mut self, _mic: f32, _speaker: f32) {}
 }

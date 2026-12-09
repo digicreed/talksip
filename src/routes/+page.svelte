@@ -39,6 +39,8 @@
   import Chats from "$lib/Chats.svelte";
   import AccountDialog from "$lib/AccountDialog.svelte";
   import AccountsDialog from "$lib/AccountsDialog.svelte";
+  import IncomingCall from "$lib/IncomingCall.svelte";
+  import ShortcutsDialog from "$lib/ShortcutsDialog.svelte";
   import SettingsDialog from "$lib/SettingsDialog.svelte";
 
   type Tab = "keypad" | "recents" | "contacts" | "chats";
@@ -95,6 +97,8 @@
   const live = $derived(calls.filter((c) => c !== waiting));
   const call = $derived(live.find((c) => c.state !== "held") ?? live.at(-1) ?? null);
   const other = $derived(live.find((c) => c !== call) ?? null);
+  /** A call ringing with nothing else going on: it gets the whole window. */
+  const ringing = $derived(call?.state === "incoming" && !other ? call : null);
   // Chat messages, oldest first, and how many are unread per peer.
   let messages = $state<ChatMessage[]>([]);
   let unread = $state<Record<string, number>>({});
@@ -120,6 +124,7 @@
   let autoAnswer = $state(false);
   let error = $state("");
   let showAccounts = $state(false);
+  let showShortcuts = $state(false);
   /** The account being edited, null for a new one, undefined when closed. */
   let editingAccount = $state<AccountConfig | null | undefined>(undefined);
 
@@ -338,6 +343,9 @@
       if (key === "p") {
         e.preventDefault();
         showSettings = !!settings;
+      } else if (key === "s") {
+        e.preventDefault();
+        showShortcuts = !!settings;
       } else if (key === "q") {
         e.preventDefault();
         sip.exitApp();
@@ -348,7 +356,7 @@
       showMenu = false;
       cancelEntry();
     }
-    if (showAccounts || editingAccount !== undefined || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (showAccounts || showShortcuts || editingAccount !== undefined || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
     const typing = e.target instanceof HTMLInputElement;
     if (e.key === "Enter") {
       // Also stops Enter from re-clicking whichever keypad button has focus.
@@ -437,6 +445,33 @@
       number = "";
       entry = null;
     });
+  }
+
+  const connected = $derived(call?.state === "active" || call?.state === "held");
+
+  /** Whether a shortcut can do anything right now. */
+  function shortcutReady(s: sip.Shortcut) {
+    if (s.action === "call") return !call || (connected && !other);
+    if (s.action === "transfer") return connected && !conference;
+    return call?.state === "active";
+  }
+
+  function runShortcut(s: sip.Shortcut) {
+    if (!shortcutReady(s)) return;
+    if (s.action === "call") dial(s.number);
+    else if (s.action === "transfer") run(() => sip.transfer(call!.id, s.number));
+    else run(() => sip.sendDtmf(call!.id, s.number));
+  }
+
+  function saveShortcuts(shortcuts: sip.Shortcut[]) {
+    showShortcuts = false;
+    if (settings) saveSettings({ ...settings, shortcuts });
+  }
+
+  function declineWithMessage(c: Call) {
+    chatPeer = c.remote;
+    tab = "chats";
+    run(() => sip.hangup(c.id));
   }
 
   function openAccounts() {
@@ -549,6 +584,9 @@
         <button role="menuitem" disabled={!settings} onclick={() => menu(() => (showSettings = true))}>
           Settings <kbd>Ctrl+P</kbd>
         </button>
+        <button role="menuitem" disabled={!settings} onclick={() => menu(() => (showShortcuts = true))}>
+          Shortcuts <kbd>Ctrl+S</kbd>
+        </button>
         <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(() => run(() => sip.recordingsOpen()))}>
           Recordings
         </button>
@@ -565,7 +603,16 @@
     {/if}
   </header>
 
-  {#if tab === "keypad"}
+  {#if ringing}
+    <IncomingCall
+      name={nameFor(ringing.remote)}
+      number={ringing.remote}
+      line={lineOf(ringing)}
+      onanswer={() => run(() => sip.answer(ringing.id))}
+      ondecline={() => run(() => sip.hangup(ringing.id))}
+      onmessage={() => declineWithMessage(ringing)}
+    />
+  {:else if tab === "keypad"}
     <section class="keypad">
       <div class="display">
         {#if call && !entry}
@@ -601,6 +648,20 @@
           </div>
         {/if}
       </div>
+
+      {#if settings?.shortcuts.length}
+        <div class="shortcuts">
+          {#each settings.shortcuts as shortcut}
+            <button
+              disabled={!shortcutReady(shortcut)}
+              title={`${shortcut.action === "call" ? "Call" : shortcut.action === "transfer" ? "Transfer to" : "Send"} ${shortcut.number}`}
+              onclick={() => runShortcut(shortcut)}
+            >
+              {shortcut.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       <div class="pad">
         {#each KEYS as [digit, letters]}
@@ -778,6 +839,9 @@
   </nav>
 </main>
 
+{#if showShortcuts && settings}
+  <ShortcutsDialog initial={settings.shortcuts} onsave={saveShortcuts} onclose={() => (showShortcuts = false)} />
+{/if}
 {#if showAccounts && editingAccount === undefined}
   <AccountsDialog
     {accounts}
@@ -1149,6 +1213,33 @@
     transform: scale(0.98);
   }
 
+  .shortcuts {
+    display: flex;
+    flex: none;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .shortcuts button {
+    flex: none;
+    max-width: 120px;
+    height: 28px;
+    padding: 0 12px;
+    overflow: hidden;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-deep);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background: var(--accent-soft);
+    border: none;
+    border-radius: 999px;
+  }
+  .shortcuts button:disabled {
+    color: var(--muted);
+    background: var(--key-press);
+    opacity: 0.7;
+  }
   .chips {
     display: grid;
     grid-auto-flow: column;

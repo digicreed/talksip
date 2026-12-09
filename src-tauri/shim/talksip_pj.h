@@ -126,6 +126,11 @@ int ts_audio_device_info(int index, char *name, int len, char *driver,
                          int driver_len, int *inputs, int *outputs);
 /* Pass -1 for the system default. */
 int ts_set_audio_devices(int capture, int playback);
+/* Playback device that incoming calls ring on, for example speakers while
+ * calls use a headset. -1 rings on the call audio device. */
+int ts_set_ring_device(int playback);
+/* Non-zero while the separate ring device is open and ringing. */
+int ts_ring_device_active(void);
 /* 1.0 is unchanged, 0.0 is silent (a mic level of 0 mutes). */
 void ts_set_levels(float mic, float speaker);
 

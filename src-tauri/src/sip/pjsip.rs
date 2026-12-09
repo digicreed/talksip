@@ -84,6 +84,9 @@ unsafe extern "C" {
         outputs: *mut c_int,
     ) -> c_int;
     fn ts_set_audio_devices(capture: c_int, playback: c_int) -> c_int;
+    fn ts_set_ring_device(playback: c_int) -> c_int;
+    #[cfg(test)]
+    fn ts_ring_device_active() -> c_int;
     fn ts_set_levels(mic: f32, speaker: f32);
     fn ts_strerror(status: c_int, buf: *mut c_char, len: c_int);
 }
@@ -657,6 +660,21 @@ impl SipEngine for PjsipEngine {
         check(unsafe { ts_set_audio_devices(index_of(input, true), index_of(output, false)) })
     }
 
+    fn set_ring_device(&mut self, output: Option<&str>) -> SipResult<()> {
+        if self.null_audio {
+            return Ok(());
+        }
+        let index = output
+            .and_then(|name| {
+                self.audio_devices()
+                    .iter()
+                    .position(|d| d.output && d.name == name)
+            })
+            .map_or(-1, |index| index as c_int);
+        // SAFETY: a plain integer; -1 means "no separate device".
+        check(unsafe { ts_set_ring_device(index) })
+    }
+
     fn set_levels(&mut self, mic: f32, speaker: f32) {
         // SAFETY: plain floats.
         unsafe { ts_set_levels(mic.clamp(0.0, 4.0), speaker.clamp(0.0, 4.0)) }
@@ -887,12 +905,70 @@ mod tests {
         std::fs::write(&ringtone, wav).expect("write ringtone");
         engine.set_ringtone(Some(&ringtone)).expect("ringtone set");
 
+        // A call from outside, which rings; looped-back calls below only
+        // beep, because their other leg counts as a call in progress.
+        // Optionally (it makes a sound) the ring goes to a real device.
+        let ring_device = std::env::var("TALKSIP_TEST_RING_DEVICE")
+            .ok()
+            .and_then(|_| engine.audio_devices().iter().position(|d| d.output));
+        if let Some(index) = ring_device {
+            // SAFETY: a plain integer.
+            check(unsafe { ts_set_ring_device(index as c_int) }).expect("ring device set");
+        }
+        let caller = UdpSocket::bind("127.0.0.1:0").expect("bind caller");
+        let caller_port = caller.local_addr().unwrap().port();
+        let request = |method: &str| {
+            let body = if method == "INVITE" {
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+                 m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+            } else {
+                ""
+            };
+            format!(
+                "{method} sip:test@127.0.0.1:{port} SIP/2.0\r\n\
+                 Via: SIP/2.0/UDP 127.0.0.1:{caller_port};branch=z9hG4bKouter{caller_port}\r\n\
+                 Max-Forwards: 70\r\n\
+                 From: <sip:7777@127.0.0.1:{caller_port}>;tag=outer\r\n\
+                 To: <sip:test@127.0.0.1:{port}>\r\n\
+                 Call-ID: outer-{caller_port}\r\n\
+                 CSeq: 1 {method}\r\n\
+                 Contact: <sip:7777@127.0.0.1:{caller_port}>\r\n\
+                 Content-Type: application/sdp\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        caller
+            .send_to(request("INVITE").as_bytes(), ("127.0.0.1", port))
+            .expect("send INVITE");
+        let outside = wait(None, CallState::Incoming);
+        if ring_device.is_some() {
+            thread::sleep(Duration::from_millis(800));
+            // SAFETY: no arguments.
+            assert_eq!(
+                unsafe { ts_ring_device_active() },
+                1,
+                "ring device did not open"
+            );
+        }
+        caller
+            .send_to(request("CANCEL").as_bytes(), ("127.0.0.1", port))
+            .expect("send CANCEL");
+        wait(Some(outside), CallState::Ended);
+        // SAFETY: no arguments; a plain integer.
+        unsafe {
+            assert_eq!(ts_ring_device_active(), 0, "ring device still open");
+            check(ts_set_ring_device(-1)).expect("ring device cleared");
+        }
+        if ring_device.is_some() {
+            println!("rang on output device {ring_device:?}");
+        }
+
         let outgoing = engine
             .make_call(&format!("sip:127.0.0.1:{port}"))
             .expect("call starts");
         let incoming = wait(None, CallState::Incoming);
         assert_ne!(incoming, outgoing);
-
         engine.answer(incoming).expect("answer");
         wait(Some(outgoing), CallState::Active);
 
