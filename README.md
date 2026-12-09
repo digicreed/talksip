@@ -2,17 +2,17 @@
 
 A lightweight, open-source SIP softphone for the desktop, by Talkloop.
 
-> **Status: Phase 5.** Talk SIP registers with a SIP server and makes and
-> receives audio calls through PJSIP over UDP, TCP or TLS, with optional SRTP,
-> hold, mute, DTMF, DND, auto answer, blind and attended transfer, three-way
-> conference and call recording (WAV). The account is saved (password in
-> Windows Credential Manager) and re-registered on launch. It rings on
-> incoming and outgoing calls, lets you pick audio devices and levels, lives
-> in the system tray and can start with Windows. Calls are logged across
-> restarts and there is a simple contact list. Network settings cover STUN,
-> ICE, codec choice and order, and optional TLS certificate verification
-> (off by default, so self-signed PBXs keep working). Not there yet: Opus,
-> custom ringtones, an installer, and the rest of the checklist below.
+> **Status: Phases 7 and 8 in progress.** Talk SIP registers with a SIP
+> server and makes and receives audio calls through PJSIP over UDP, TCP or
+> TLS, with optional SRTP. Calling: hold, mute, DTMF, DND, auto answer, call
+> waiting, blind and attended transfer, three-way conference and recording
+> (WAV). Codecs: Opus, G.722, G.711, GSM, iLBC and Speex, in an order you
+> choose. Also: text messaging (SIP MESSAGE) with a chat view, voicemail
+> indicator, custom ringtone, saved account (password in Windows Credential
+> Manager), call log, contacts, audio device and level settings including
+> WASAPI devices, STUN, ICE, optional TLS certificate verification, system
+> tray and start with Windows. Not there yet: an installer, multiple
+> accounts, video, presence, and the rest of the checklist below.
 
 ## Stack
 
@@ -59,6 +59,11 @@ and set `TALKSIP_TEST_TLS_PORT=5061`. Without it, the build prints a warning and
 4. ~~Hold, transfer, conference, recording, DND, auto-answer~~ (done)
 5. ~~TLS verification, SRTP, STUN/ICE, codec selection~~ (done; interop testing against real PBXs still open)
 6. Signed installer and auto-update
+7. Audio quality and parity: ~~Opus, WASAPI devices, call waiting, custom
+   ringtone, voicemail indicator~~ (done); separate ring device, presence,
+   import/export, shortcuts editor
+8. Beyond audio: ~~text messaging~~ (done); multiple accounts, click-to-call
+   (`tel:`/`sip:` links), video
 
 ## MicroSIP parity checklist
 

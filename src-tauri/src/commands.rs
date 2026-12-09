@@ -11,8 +11,10 @@ use crate::history::CallRecord;
 use crate::sip::{AccountConfig, AudioDevice, CallId, Codec, SipEngine, SipResult};
 use crate::state::AppState;
 use crate::storage::{
-    self, ACCOUNT_FILE, CALL_LOG_FILE, CONTACTS_FILE, Contact, SETTINGS_FILE, Settings,
+    self, ACCOUNT_FILE, CALL_LOG_FILE, CONTACTS_FILE, ChatMessage, Contact, MESSAGES_FILE,
+    SETTINGS_FILE, Settings,
 };
+use tauri_plugin_dialog::DialogExt;
 
 fn engine<'a>(state: &'a State<'_, AppState>) -> SipResult<MutexGuard<'a, Box<dyn SipEngine>>> {
     state
@@ -25,6 +27,7 @@ fn engine<'a>(state: &'a State<'_, AppState>) -> SipResult<MutexGuard<'a, Box<dy
 pub fn apply_audio(engine: &mut dyn SipEngine, settings: &Settings, muted: bool) -> SipResult<()> {
     let mic = if muted { 0.0 } else { settings.mic_volume };
     engine.set_levels(mic, settings.speaker_volume);
+    engine.set_ringtone(settings.ringtone.as_deref().map(std::path::Path::new))?;
     engine.set_audio_devices(
         settings.mic_device.as_deref(),
         settings.speaker_device.as_deref(),
@@ -270,6 +273,52 @@ pub fn contacts_get(app: AppHandle) -> Vec<Contact> {
 #[tauri::command]
 pub fn contacts_set(app: AppHandle, contacts: Vec<Contact>) -> SipResult<()> {
     storage::save(&app, CONTACTS_FILE, &contacts)
+}
+
+/// Every saved chat message, oldest first.
+#[tauri::command]
+pub fn messages_get(app: AppHandle) -> Vec<ChatMessage> {
+    storage::load(&app, MESSAGES_FILE).unwrap_or_default()
+}
+
+/// Sends a text message and saves it. A later refusal by the server arrives
+/// as a `messagefailed` event.
+#[tauri::command]
+pub fn message_send(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer: String,
+    text: String,
+) -> SipResult<ChatMessage> {
+    let (peer, text) = (peer.trim().to_string(), text.trim().to_string());
+    if peer.is_empty() || text.is_empty() {
+        return Err("Nothing to send".into());
+    }
+    engine(&state)?.send_message(&peer, &text)?;
+    let message = ChatMessage::now(peer, true, text);
+    storage::append_message(&app, &message)?;
+    Ok(message)
+}
+
+/// Deletes the conversation with `peer`.
+#[tauri::command]
+pub fn messages_clear(app: AppHandle, peer: String) -> SipResult<()> {
+    let mut all: Vec<ChatMessage> = storage::load(&app, MESSAGES_FILE).unwrap_or_default();
+    all.retain(|m| m.peer != peer);
+    storage::save(&app, MESSAGES_FILE, &all)
+}
+
+/// Lets the user choose a WAV file to ring with. Async so the dialog does
+/// not block the main thread; `None` when cancelled.
+#[tauri::command(async)]
+pub fn ringtone_pick(app: AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title("Choose a ringtone")
+        .add_filter("WAV audio", &["wav"])
+        .blocking_pick_file()
+        .and_then(|file| file.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]

@@ -20,10 +20,14 @@ struct TsEvent {
     code: c_int,
     remote: [c_char; 256],
     reason: [c_char; 128],
+    text: [c_char; 1024],
 }
 
 const TS_EVENT_REGISTRATION: c_int = 0;
 const TS_EVENT_TRANSFER: c_int = 2;
+const TS_EVENT_VOICEMAIL: c_int = 3;
+const TS_EVENT_MESSAGE: c_int = 4;
+const TS_EVENT_MESSAGE_FAILED: c_int = 5;
 
 type EventCallback = extern "C" fn(*const TsEvent, *mut c_void);
 
@@ -57,6 +61,8 @@ unsafe extern "C" {
     fn ts_set_auto_answer(enabled: c_int);
     #[cfg(test)]
     fn ts_set_single_call(enabled: c_int);
+    fn ts_send_message(uri: *const c_char, text: *const c_char) -> c_int;
+    fn ts_set_ringtone(path: *const c_char) -> c_int;
     fn ts_set_stun(server: *const c_char) -> c_int;
     fn ts_codec_count() -> c_int;
     fn ts_codec_info(index: c_int, id: *mut c_char, len: c_int, priority: *mut c_int) -> c_int;
@@ -66,6 +72,8 @@ unsafe extern "C" {
         index: c_int,
         name: *mut c_char,
         len: c_int,
+        driver: *mut c_char,
+        driver_len: c_int,
         inputs: *mut c_int,
         outputs: *mut c_int,
     ) -> c_int;
@@ -151,6 +159,31 @@ extern "C" fn on_event(event: *const TsEvent, user: *mut c_void) {
         return;
     }
 
+    match event.kind {
+        TS_EVENT_VOICEMAIL => {
+            return sink(SipEvent::Voicemail {
+                waiting: event.state == 1,
+                new: event.code.max(0) as u32,
+            });
+        }
+        TS_EVENT_MESSAGE => {
+            return sink(SipEvent::Message {
+                remote: remote_label(&field(&event.remote)),
+                text: field(&event.text),
+            });
+        }
+        TS_EVENT_MESSAGE_FAILED => {
+            return sink(SipEvent::MessageFailed {
+                remote: remote_label(&field(&event.remote)),
+                reason: reason.map_or_else(
+                    || format!("error {}", event.code),
+                    |r| format!("{r} ({})", event.code),
+                ),
+            });
+        }
+        _ => {}
+    }
+
     let state = match event.state {
         0 => CallState::Calling,
         1 => CallState::Ringing,
@@ -200,12 +233,29 @@ impl PjsipEngine {
             )
         })
         .map_err(|e| format!("Could not start the SIP engine: {e}"))?;
-        Ok(Self {
+        let mut engine = Self {
             sink,
             account: None,
             null_audio,
             ice: false,
-        })
+        };
+        // pjsua's own order starts with Speex; prefer what PBXs expect.
+        let preferred = ["opus", "G722", "PCMU", "PCMA"];
+        let mut order: Vec<String> = engine
+            .codecs()
+            .into_iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.id)
+            .collect();
+        order.sort_by_key(|id| {
+            let name = id.split('/').next().unwrap_or_default();
+            preferred
+                .iter()
+                .position(|p| *p == name)
+                .unwrap_or(preferred.len())
+        });
+        engine.set_codecs(&order)?;
+        Ok(engine)
     }
 
     /// UDP port the SIP transport is bound to.
@@ -392,6 +442,25 @@ impl SipEngine for PjsipEngine {
         unsafe { ts_set_auto_answer(c_int::from(enabled)) }
     }
 
+    fn send_message(&mut self, target: &str, text: &str) -> SipResult<()> {
+        let uri = c_string(&self.call_uri(target)?)?;
+        let text = c_string(text)?;
+        // SAFETY: both are valid C strings; pjsua copies them.
+        check(unsafe { ts_send_message(uri.as_ptr(), text.as_ptr()) })
+    }
+
+    fn set_ringtone(&mut self, path: Option<&std::path::Path>) -> SipResult<()> {
+        let path = match path {
+            Some(path) => path.to_str().ok_or("Invalid ringtone path")?,
+            None => "",
+        };
+        let path = c_string(path)?;
+        // SAFETY: `path` is a valid C string; pjsua copies it.
+        check(unsafe { ts_set_ringtone(path.as_ptr()) }).map_err(|e| {
+            format!("Could not use that ringtone (it must be a 16-bit PCM WAV file): {e}")
+        })
+    }
+
     fn set_ice(&mut self, enabled: bool) {
         self.ice = enabled;
     }
@@ -449,19 +518,31 @@ impl SipEngine for PjsipEngine {
         (0..count)
             .filter_map(|index| {
                 let mut name = [0 as c_char; 128];
+                let mut driver = [0 as c_char; 32];
                 let (mut inputs, mut outputs) = (0, 0);
-                // SAFETY: the buffer and both out pointers are valid for the call.
+                // SAFETY: both buffers and both out pointers are valid for the call.
                 let status = unsafe {
                     ts_audio_device_info(
                         index,
                         name.as_mut_ptr(),
                         name.len() as c_int,
+                        driver.as_mut_ptr(),
+                        driver.len() as c_int,
                         &mut inputs,
                         &mut outputs,
                     )
                 };
-                (status == 0).then(|| AudioDevice {
-                    name: field(&name),
+                // The same device shows up once per audio backend. The
+                // classic one keeps its plain name, so saved choices still
+                // match; the others say which backend they are.
+                let (name, driver) = (field(&name), field(&driver));
+                let name = if driver == "WMME" {
+                    name
+                } else {
+                    format!("{name} [{driver}]")
+                };
+                (status == 0).then_some(AudioDevice {
+                    name,
                     input: inputs > 0,
                     output: outputs > 0,
                 })
@@ -584,6 +665,8 @@ mod tests {
 
         // Codecs: G.711 is always built in; keep only two, A-law first.
         let all = engine.codecs();
+        println!("codecs: {all:?}");
+        println!("audio devices: {:?}", engine.audio_devices());
         assert!(all.iter().any(|c| c.id == "PCMU/8000/1"), "got {all:?}");
         assert!(engine.set_codecs(&["nope/1/1".into()]).is_err());
         engine
@@ -661,6 +744,42 @@ mod tests {
             "digest credentials were sent"
         );
 
+        // A text message to our own port comes straight back.
+        engine
+            .send_message(&format!("sip:127.0.0.1:{port}"), "hello there")
+            .expect("message sent");
+        loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for the message");
+            if let SipEvent::Message { text, .. } = event {
+                assert_eq!(text, "hello there");
+                break;
+            }
+        }
+
+        // Ringtone: a missing file is refused, a valid WAV is accepted.
+        assert!(
+            engine
+                .set_ringtone(Some(std::path::Path::new("no-such-file.wav")))
+                .is_err()
+        );
+        let ringtone = std::env::temp_dir().join(format!("talksip-ring-{port}.wav"));
+        let samples = vec![0u8; 8000];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        // PCM, mono, 8 kHz, 16-bit.
+        for field in [16u32, 0x0001_0001, 8000, 16000, 0x0010_0002] {
+            wav.extend_from_slice(&field.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&samples);
+        std::fs::write(&ringtone, wav).expect("write ringtone");
+        engine.set_ringtone(Some(&ringtone)).expect("ringtone set");
+
         let outgoing = engine
             .make_call(&format!("sip:127.0.0.1:{port}"))
             .expect("call starts");
@@ -736,6 +855,9 @@ mod tests {
             .make_call(&format!("sip:127.0.0.1:{port}"))
             .expect("call starts");
         wait(Some(rejected), CallState::Ended);
+
+        engine.set_ringtone(None).expect("ringtone cleared");
+        let _ = std::fs::remove_file(&ringtone);
 
         engine.unregister().expect("unregister");
         wait_reg(RegState::Unregistered);

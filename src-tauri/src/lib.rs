@@ -14,12 +14,14 @@ use tauri_plugin_autostart::MacosLauncher;
 use history::{CallRecord, CallTracker, MAX_RECORDS};
 use sip::{CallState, EventSink, SipEngine, SipEvent};
 use state::AppState;
-use storage::{CALL_LOG_FILE, SETTINGS_FILE, Settings};
+use storage::{CALL_LOG_FILE, ChatMessage, SETTINGS_FILE, Settings};
 
 /// Name of the event the UI listens on for registration and call updates.
 const SIP_EVENT: &str = "sip-event";
 /// Tells the UI a call was added to the log; the payload is the new record.
 const CALL_LOGGED_EVENT: &str = "call-logged";
+/// A text message arrived; the payload is the saved `ChatMessage`.
+const CHAT_EVENT: &str = "chat-message";
 /// Passed by the autostart entry so a login launch starts in the tray.
 const MINIMIZED_ARG: &str = "--minimized";
 
@@ -92,6 +94,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec![MINIMIZED_ARG]),
@@ -100,6 +103,14 @@ pub fn run() {
             let handle = app.handle().clone();
             let tracker = Mutex::new(CallTracker::default());
             let sink: EventSink = Arc::new(move |event| {
+                if let SipEvent::Message { remote, text } = event {
+                    let message = ChatMessage::now(remote, false, text);
+                    if let Err(e) = storage::append_message(&handle, &message) {
+                        eprintln!("could not save a message: {e}");
+                    }
+                    let _ = handle.emit(CHAT_EVENT, message);
+                    return;
+                }
                 let finished = tracker.lock().ok().and_then(|mut t| t.on_event(&event));
                 if let Some(record) = finished {
                     log_call(&handle, record);
@@ -169,6 +180,10 @@ pub fn run() {
             commands::call_log_clear,
             commands::contacts_get,
             commands::contacts_set,
+            commands::messages_get,
+            commands::message_send,
+            commands::messages_clear,
+            commands::ringtone_pick,
             commands::exit_app,
         ])
         .build(tauri::generate_context!())

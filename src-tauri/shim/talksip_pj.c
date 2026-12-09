@@ -1,3 +1,5 @@
+#include <stdlib.h>
+#include <string.h>
 #include "talksip_pj.h"
 
 #include <pjsua-lib/pjsua.h>
@@ -32,6 +34,11 @@ static pjsua_recorder_id g_rec = PJSUA_INVALID_ID;
 static pj_pool_t *g_pool;
 static ts_tone g_ringback = {NULL, PJSUA_INVALID_ID, PJ_FALSE}; /* outgoing */
 static ts_tone g_ring = {NULL, PJSUA_INVALID_ID, PJ_FALSE};     /* incoming */
+/* A soft beep for a call that arrives while another is in progress. */
+static ts_tone g_waiting = {NULL, PJSUA_INVALID_ID, PJ_FALSE};
+/* Optional WAV file that replaces g_ring. */
+static pjsua_player_id g_ring_player = PJSUA_INVALID_ID;
+static pj_bool_t g_ring_player_on;
 
 /* pjlib requires every thread that calls it to be registered first. */
 static void ensure_thread(void)
@@ -116,6 +123,31 @@ static void tone_destroy(ts_tone *tone)
     tone->slot = PJSUA_INVALID_ID;
 }
 
+static void ring_start(pj_bool_t in_call)
+{
+    if (in_call) {
+        tone_start(&g_waiting);
+    } else if (g_ring_player != PJSUA_INVALID_ID) {
+        if (!g_ring_player_on) {
+            g_ring_player_on = PJ_TRUE;
+            pjsua_player_set_pos(g_ring_player, 0);
+            pjsua_conf_connect(pjsua_player_get_conf_port(g_ring_player), 0);
+        }
+    } else {
+        tone_start(&g_ring);
+    }
+}
+
+static void ring_stop(void)
+{
+    tone_stop(&g_ring);
+    tone_stop(&g_waiting);
+    if (g_ring_player_on) {
+        g_ring_player_on = PJ_FALSE;
+        pjsua_conf_disconnect(pjsua_player_get_conf_port(g_ring_player), 0);
+    }
+}
+
 static void emit_call(pjsua_call_id call_id, int state, const pjsua_call_info *ci)
 {
     ts_event ev;
@@ -173,6 +205,42 @@ static pj_bool_t has_other_calls(pjsua_call_id call_id)
     return PJ_FALSE;
 }
 
+/* True when a call other than call_id is still ringing here. */
+static pj_bool_t unanswered_call(pjsua_call_id call_id)
+{
+    pjsua_call_id ids[PJSUA_MAX_CALLS];
+    unsigned count = PJ_ARRAY_SIZE(ids), i;
+    pjsua_call_info ci;
+
+    if (pjsua_enum_calls(ids, &count) != PJ_SUCCESS)
+        return PJ_FALSE;
+    for (i = 0; i < count; ++i) {
+        if (ids[i] != call_id && pjsua_call_get_info(ids[i], &ci) == PJ_SUCCESS &&
+            ci.role == PJSIP_ROLE_UAS &&
+            (ci.state == PJSIP_INV_STATE_INCOMING || ci.state == PJSIP_INV_STATE_EARLY))
+            return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
+/* Puts every connected call except call_id on hold. */
+static void hold_others(pjsua_call_id call_id)
+{
+    pjsua_call_id ids[PJSUA_MAX_CALLS];
+    unsigned count = PJ_ARRAY_SIZE(ids), i;
+    pjsua_call_info ci;
+
+    if (pjsua_enum_calls(ids, &count) != PJ_SUCCESS)
+        return;
+    for (i = 0; i < count; ++i) {
+        if (ids[i] != call_id && pjsua_call_get_info(ids[i], &ci) == PJ_SUCCESS &&
+            ci.state == PJSIP_INV_STATE_CONFIRMED &&
+            ci.media_status == PJSUA_CALL_MEDIA_ACTIVE)
+            pjsua_call_set_hold(ids[i], NULL);
+    }
+    g_conference = PJ_FALSE;
+}
+
 static void record_stop(void)
 {
     if (g_rec != PJSUA_INVALID_ID) {
@@ -189,8 +257,11 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
     PJ_UNUSED_ARG(acc_id);
     PJ_UNUSED_ARG(rdata);
 
-    /* Single call mode: anything arriving during a call is busy. */
-    if (g_dnd || (g_single_call && pjsua_call_get_count() > 1)) {
+    pj_bool_t in_call = has_other_calls(call_id);
+
+    /* One call can wait while another is in progress; a third is busy.
+     * (The count includes this call.) */
+    if (g_dnd || (g_single_call && pjsua_call_get_count() > 2)) {
         pjsua_call_answer(call_id, PJSIP_SC_BUSY_HERE, NULL, NULL);
         return;
     }
@@ -199,10 +270,11 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
 
     pjsua_call_answer(call_id, PJSIP_SC_RINGING, NULL, NULL);
     emit_call(call_id, TS_CALL_INCOMING, &ci);
-    if (g_auto_answer)
+    /* Never auto answer over a call that is already in progress. */
+    if (g_auto_answer && !(g_single_call && in_call))
         pjsua_call_answer(call_id, PJSIP_SC_OK, NULL, NULL);
     else
-        tone_start(&g_ring);
+        ring_start(in_call);
 }
 
 static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
@@ -228,15 +300,18 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
         break;
     case PJSIP_INV_STATE_CONFIRMED:
         tone_stop(&g_ringback);
-        tone_stop(&g_ring);
+        ring_stop();
         emit_call(call_id, TS_CALL_ACTIVE, &ci);
         break;
     case PJSIP_INV_STATE_DISCONNECTED:
         tone_stop(&g_ringback);
-        tone_stop(&g_ring);
+        ring_stop();
         if (!has_other_calls(call_id)) {
             g_conference = PJ_FALSE;
             record_stop();
+        } else if (unanswered_call(call_id)) {
+            /* The call that was waiting is now the only one: ring properly. */
+            ring_start(PJ_FALSE);
         }
         emit_call(call_id, TS_CALL_ENDED, &ci);
         break;
@@ -295,6 +370,98 @@ static void on_call_transfer_status(pjsua_call_id call_id, int st_code,
         pjsua_call_hangup(call_id, 0, NULL, NULL);
 }
 
+/* Case-insensitive search for a header line in a message body; returns the
+ * text after "name:" with leading spaces skipped, or NULL. */
+static const char *body_field(const char *body, const char *name)
+{
+    pj_size_t len = strlen(name);
+    const char *line = body;
+
+    while (line && *line) {
+        if (pj_ansi_strnicmp(line, name, len) == 0 && line[len] == ':') {
+            line += len + 1;
+            while (*line == ' ' || *line == '\t')
+                ++line;
+            return line;
+        }
+        line = strchr(line, '\n');
+        if (line)
+            ++line;
+    }
+    return NULL;
+}
+
+/* Voicemail status (RFC 3842 message-summary). */
+static void on_mwi_info(pjsua_acc_id acc_id, pjsua_mwi_info *info)
+{
+    char body[512];
+    const char *value;
+    pjsip_msg_body *b;
+    ts_event ev;
+    int len;
+
+    if (!g_cb || acc_id != g_acc || !info->rdata || !info->rdata->msg_info.msg)
+        return;
+    b = info->rdata->msg_info.msg->body;
+    if (!b || !b->data || b->len == 0)
+        return;
+    len = (int)b->len < (int)sizeof(body) - 1 ? (int)b->len : (int)sizeof(body) - 1;
+    pj_memcpy(body, b->data, len);
+    body[len] = '\0';
+
+    pj_bzero(&ev, sizeof(ev));
+    ev.kind = TS_EVENT_VOICEMAIL;
+    value = body_field(body, "Messages-Waiting");
+    ev.state = value && pj_ansi_strnicmp(value, "yes", 3) == 0;
+    /* "Voice-Message: new/old" */
+    value = body_field(body, "Voice-Message");
+    if (value)
+        ev.code = atoi(value);
+    g_cb(&ev, g_user);
+}
+
+static void on_pager(pjsua_call_id call_id, const pj_str_t *from,
+                     const pj_str_t *to, const pj_str_t *contact,
+                     const pj_str_t *mime_type, const pj_str_t *body)
+{
+    ts_event ev;
+    pj_str_t plain = pj_str("text/plain");
+
+    PJ_UNUSED_ARG(call_id);
+    PJ_UNUSED_ARG(to);
+    PJ_UNUSED_ARG(contact);
+    /* Typing indicators and other non-text payloads are not messages. */
+    if (!g_cb || body->slen <= 0 ||
+        (mime_type->slen > 0 && pj_strnicmp(mime_type, &plain, plain.slen) != 0))
+        return;
+
+    pj_bzero(&ev, sizeof(ev));
+    ev.kind = TS_EVENT_MESSAGE;
+    copy_pj_str(ev.remote, sizeof(ev.remote), from);
+    copy_pj_str(ev.text, sizeof(ev.text), body);
+    g_cb(&ev, g_user);
+}
+
+static void on_pager_status(pjsua_call_id call_id, const pj_str_t *to,
+                            const pj_str_t *body, void *user_data,
+                            pjsip_status_code status, const pj_str_t *reason)
+{
+    ts_event ev;
+
+    PJ_UNUSED_ARG(call_id);
+    PJ_UNUSED_ARG(user_data);
+    if (!g_cb || status / 100 == 2)
+        return;
+
+    pj_bzero(&ev, sizeof(ev));
+    ev.kind = TS_EVENT_MESSAGE_FAILED;
+    ev.code = status;
+    copy_pj_str(ev.remote, sizeof(ev.remote), to);
+    copy_pj_str(ev.reason, sizeof(ev.reason), reason);
+    copy_pj_str(ev.text, sizeof(ev.text), body);
+    g_cb(&ev, g_user);
+}
+
 static void on_reg_state2(pjsua_acc_id acc_id, pjsua_reg_info *info)
 {
     pjsua_acc_info ai;
@@ -349,6 +516,9 @@ int ts_init(int null_audio, int verify_tls, ts_event_cb cb, void *user)
     cfg.cb.on_call_media_state = &on_call_media_state;
     cfg.cb.on_reg_state2 = &on_reg_state2;
     cfg.cb.on_call_transfer_status = &on_call_transfer_status;
+    cfg.cb.on_mwi_info = &on_mwi_info;
+    cfg.cb.on_pager = &on_pager;
+    cfg.cb.on_pager_status = &on_pager_status;
 
     pjsua_logging_config_default(&log_cfg);
     log_cfg.level = 3;
@@ -396,6 +566,9 @@ int ts_init(int null_audio, int verify_tls, ts_event_cb cb, void *user)
     if (status == PJ_SUCCESS)
         status = tone_create(&g_ring, "ring", &media_cfg, 800, 640, 200, 100, 3,
                              3000);
+    if (status == PJ_SUCCESS)
+        status = tone_create(&g_waiting, "waiting", &media_cfg, 440, 0, 250, 150,
+                             2, 8000);
     if (status != PJ_SUCCESS)
         goto on_error;
 
@@ -409,6 +582,7 @@ int ts_init(int null_audio, int verify_tls, ts_event_cb cb, void *user)
 on_error:
     tone_destroy(&g_ringback);
     tone_destroy(&g_ring);
+    tone_destroy(&g_waiting);
     if (g_pool) {
         pj_pool_release(g_pool);
         g_pool = NULL;
@@ -426,10 +600,16 @@ void ts_shutdown(void)
     ensure_thread();
     g_cb = NULL;
     record_stop();
+    ring_stop();
+    if (g_ring_player != PJSUA_INVALID_ID) {
+        pjsua_player_destroy(g_ring_player);
+        g_ring_player = PJSUA_INVALID_ID;
+    }
     g_conference = PJ_FALSE;
     g_use_stun = PJ_FALSE;
     tone_destroy(&g_ringback);
     tone_destroy(&g_ring);
+    tone_destroy(&g_waiting);
     pj_pool_release(g_pool);
     g_pool = NULL;
     /* Hangs up calls and unregisters accounts before tearing down. */
@@ -485,6 +665,8 @@ int ts_register(const char *id, const char *reg_uri, const char *username,
                                               : PJMEDIA_SRTP_DISABLED;
     /* Allow SRTP on any transport; plenty of PBXs run SDES over UDP. */
     acc.srtp_secure_signaling = 0;
+    /* Ask the server for voicemail status; harmless if it has none. */
+    acc.mwi_enabled = PJ_TRUE;
     /* ICE finds a media path through NAT; the defaults come from pjsua. */
     acc.sip_stun_use = acc.media_stun_use =
         g_use_stun ? PJSUA_STUN_USE_DEFAULT : PJSUA_STUN_USE_DISABLED;
@@ -523,21 +705,7 @@ int ts_make_call(const char *uri, int *call_id)
         return PJSIP_EINVALIDURI;
 
     /* A second call: park whoever we are talking to. */
-    {
-        pjsua_call_id ids[PJSUA_MAX_CALLS];
-        unsigned count = PJ_ARRAY_SIZE(ids), i;
-        pjsua_call_info ci;
-
-        if (pjsua_enum_calls(ids, &count) == PJ_SUCCESS) {
-            for (i = 0; i < count; ++i) {
-                if (pjsua_call_get_info(ids[i], &ci) == PJ_SUCCESS &&
-                    ci.state == PJSIP_INV_STATE_CONFIRMED &&
-                    ci.media_status == PJSUA_CALL_MEDIA_ACTIVE)
-                    pjsua_call_set_hold(ids[i], NULL);
-            }
-        }
-        g_conference = PJ_FALSE;
-    }
+    hold_others(PJSUA_INVALID_ID);
 
     status = pjsua_call_make_call(g_acc != PJSUA_INVALID_ID ? g_acc : g_local_acc,
                                   &dst, NULL, NULL, NULL, &id);
@@ -551,6 +719,8 @@ int ts_answer(int call_id)
     if (!g_running)
         return PJ_EINVALIDOP;
     ensure_thread();
+    /* Answering a waiting call parks the one in progress. */
+    hold_others(call_id);
     return pjsua_call_answer(call_id, PJSIP_SC_OK, NULL, NULL);
 }
 
@@ -679,6 +849,43 @@ void ts_set_single_call(int enabled)
     g_single_call = enabled;
 }
 
+int ts_send_message(const char *uri, const char *text)
+{
+    pj_str_t to = pj_str((char *)uri);
+    pj_str_t content = pj_str((char *)text);
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    if (pjsua_verify_sip_url(uri) != PJ_SUCCESS)
+        return PJSIP_EINVALIDURI;
+    return pjsua_im_send(g_acc != PJSUA_INVALID_ID ? g_acc : g_local_acc, &to,
+                         NULL, &content, NULL, NULL);
+}
+
+int ts_set_ringtone(const char *path)
+{
+    pj_str_t file = pj_str((char *)path);
+    pjsua_player_id player = PJSUA_INVALID_ID;
+    pj_status_t status;
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+
+    /* Open the new file first, so a bad one leaves the current ring alone. */
+    if (file.slen > 0) {
+        status = pjsua_player_create(&file, 0, &player);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
+    ring_stop();
+    if (g_ring_player != PJSUA_INVALID_ID)
+        pjsua_player_destroy(g_ring_player);
+    g_ring_player = player;
+    return PJ_SUCCESS;
+}
+
 int ts_set_stun(const char *server)
 {
     pj_str_t srv = pj_str((char *)server);
@@ -746,19 +953,20 @@ int ts_audio_device_count(void)
     return (int)pjmedia_aud_dev_count();
 }
 
-int ts_audio_device_info(int index, char *name, int len, int *inputs,
-                         int *outputs)
+int ts_audio_device_info(int index, char *name, int len, char *driver,
+                         int driver_len, int *inputs, int *outputs)
 {
     pjmedia_aud_dev_info info;
     pj_status_t status;
 
-    if (!g_running || len <= 0)
+    if (!g_running || len <= 0 || driver_len <= 0)
         return PJ_EINVALIDOP;
     ensure_thread();
     status = pjmedia_aud_dev_get_info(index, &info);
     if (status != PJ_SUCCESS)
         return status;
     pj_ansi_strxcpy(name, info.name, len);
+    pj_ansi_strxcpy(driver, info.driver, driver_len);
     *inputs = (int)info.input_count;
     *outputs = (int)info.output_count;
     return PJ_SUCCESS;

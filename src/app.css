@@ -166,3 +166,165 @@ button:disabled {
     animation: none;
   }
 }
+
+/* Lists (recents, contacts, chats). */
+.list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 8px;
+  overflow-y: auto;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.toolbar input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  outline-color: var(--accent);
+  user-select: text;
+}
+.toolbar button {
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.toolbar .add {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: #fff;
+  background: var(--brand-gradient);
+  border: none;
+}
+.item,
+.item .open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  background: none;
+  border: none;
+}
+.item {
+  width: 100%;
+  padding: 7px 6px;
+  border-radius: 10px;
+}
+.item .open {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+}
+.item:hover:not(:disabled) {
+  background: var(--surface);
+}
+.badge {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--key-press);
+  border-radius: 50%;
+}
+.badge.in {
+  color: var(--accent-deep);
+  background: var(--accent-soft);
+}
+.badge.missed {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+.who {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+}
+.title,
+.sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.title.missed {
+  color: var(--danger);
+}
+.sub,
+.item time {
+  font-size: 11px;
+  color: var(--muted);
+}
+.item time {
+  flex: none;
+}
+.edit {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: var(--muted);
+  background: none;
+  border: none;
+  border-radius: 8px;
+}
+.edit:hover {
+  color: var(--text);
+  background: var(--key-press);
+}
+.empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--muted);
+}
+.empty p {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+.count {
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  color: #fff;
+  background: var(--accent);
+  border-radius: 999px;
+}

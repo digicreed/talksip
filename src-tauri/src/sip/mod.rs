@@ -113,6 +113,25 @@ pub enum SipEvent {
         state: CallState,
         remote: String,
     },
+    /// Voicemail status from the server.
+    #[cfg_attr(
+        not(has_pjsip),
+        allow(dead_code, reason = "the mock engine has no voicemail")
+    )]
+    Voicemail { waiting: bool, new: u32 },
+    /// A text message from `remote`. Turned into a saved chat message
+    /// before it reaches the UI.
+    #[cfg_attr(
+        not(has_pjsip),
+        allow(dead_code, reason = "the mock engine has no messaging")
+    )]
+    Message { remote: String, text: String },
+    /// A message to `remote` that the server or the far end refused.
+    #[cfg_attr(
+        not(has_pjsip),
+        allow(dead_code, reason = "the mock engine has no messaging")
+    )]
+    MessageFailed { remote: String, reason: String },
     /// Result of a transfer started on call `id`.
     #[cfg_attr(
         not(has_pjsip),
@@ -159,6 +178,15 @@ pub trait SipEngine: Send {
         Err(UNSUPPORTED.into())
     }
     fn stop_recording(&mut self) {}
+    /// Sends a text message to a number or SIP address.
+    fn send_message(&mut self, _target: &str, _text: &str) -> SipResult<()> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Rings with this WAV file instead of the built-in tone; `None`
+    /// restores the tone.
+    fn set_ringtone(&mut self, _path: Option<&std::path::Path>) -> SipResult<()> {
+        Ok(())
+    }
     /// Whether accounts registered from now on use ICE for media.
     fn set_ice(&mut self, _enabled: bool) {}
     /// STUN server for media (`host` or `host:port`); empty turns it off.

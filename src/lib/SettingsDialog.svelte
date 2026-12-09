@@ -29,13 +29,15 @@
     iLBC: "iLBC",
     speex: "Speex",
     opus: "Opus",
+    L16: "Linear PCM",
   };
 
   function codecName(id: string) {
     const [name, rate] = id.split("/");
     const label = CODEC_NAMES[name] ?? name;
-    // Only Speex comes in several rates, so only it needs one shown.
-    return name === "speex" ? `${label} ${Number(rate) / 1000} kHz` : label;
+    // Only these come in several variants, so only they need the rate shown.
+    if (name !== "speex" && name !== "L16") return label;
+    return `${label} ${Number(rate) / 1000} kHz${id.endsWith("/2") ? " stereo" : ""}`;
   }
 
   function moveCodec(index: number, by: number) {
@@ -44,8 +46,16 @@
     [codecs[index], codecs[to]] = [codecs[to], codecs[index]];
   }
 
-  const inputs = $derived(devices.filter((d) => d.input));
-  const outputs = $derived(devices.filter((d) => d.output));
+  // "Wave mapper" is Windows' name for the default device, offered above.
+  const real = $derived(devices.filter((d) => !d.name.startsWith("Wave mapper")));
+  const inputs = $derived(real.filter((d) => d.input));
+  const outputs = $derived(real.filter((d) => d.output));
+  const ringtoneName = $derived(settings.ringtone?.split(/[\\/]/).pop() ?? "Built-in ring");
+
+  async function chooseRingtone() {
+    const path = await sip.ringtonePick();
+    if (path) settings.ringtone = path;
+  }
   const percent = (level: number) => `${Math.round(level * 100)}%`;
 
   onMount(async () => {
@@ -99,6 +109,17 @@
       <span class="row">Speaker level <output>{percent(settings.speakerVolume)}</output></span>
       <input type="range" min="0" max="2" step="0.05" bind:value={settings.speakerVolume} />
     </label>
+
+    <div class="field">
+      <span>Ringtone</span>
+      <div class="ringtone">
+        <span class="file" title={settings.ringtone ?? ""}>{ringtoneName}</span>
+        <button type="button" disabled={!sip.inTauri} onclick={chooseRingtone}>Choose</button>
+        {#if settings.ringtone}
+          <button type="button" onclick={() => (settings.ringtone = null)}>Reset</button>
+        {/if}
+      </div>
+    </div>
 
     <label class="check">
       <input type="checkbox" bind:checked={settings.alwaysOnTop} /> Always on top
@@ -170,6 +191,36 @@
     font-size: 12.5px;
     font-weight: 500;
     color: var(--text);
+  }
+  .field {
+    display: grid;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .ringtone {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ringtone .file {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ringtone button {
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 999px;
   }
   h3 {
     margin: 6px 0 0;

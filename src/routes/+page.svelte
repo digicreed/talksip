@@ -7,6 +7,7 @@
     Delete,
     EllipsisVertical,
     Grip,
+    MessageSquare,
     Mic,
     MicOff,
     Pencil,
@@ -27,21 +28,24 @@
     AccountConfig,
     CallRecord,
     CallState,
+    ChatMessage,
     Contact,
     RegState,
     Settings,
     SipEvent,
   } from "$lib/sip";
   import ContactDialog from "$lib/ContactDialog.svelte";
+  import Chats from "$lib/Chats.svelte";
   import AccountDialog from "$lib/AccountDialog.svelte";
   import SettingsDialog from "$lib/SettingsDialog.svelte";
 
-  type Tab = "keypad" | "recents" | "contacts";
+  type Tab = "keypad" | "recents" | "contacts" | "chats";
 
   const TABS = [
     { id: "keypad", label: "Keypad", icon: Grip },
     { id: "recents", label: "Recents", icon: Clock },
     { id: "contacts", label: "Contacts", icon: Users },
+    { id: "chats", label: "Chats", icon: MessageSquare },
   ] as const;
   const KEYS: [string, string][] = [
     ["1", ""], ["2", "ABC"], ["3", "DEF"],
@@ -80,8 +84,17 @@
   // At most two calls: the one in front, and one parked or merged with it.
   let calls = $state<Call[]>([]);
   /** The call the buttons act on: the one not on hold, if there is one. */
-  const call = $derived(calls.find((c) => c.state !== "held") ?? calls.at(-1) ?? null);
-  const other = $derived(calls.find((c) => c !== call) ?? null);
+  /** A call that arrived while another was in progress. */
+  const waiting = $derived(calls.length > 1 ? (calls.find((c) => c.state === "incoming") ?? null) : null);
+  const live = $derived(calls.filter((c) => c !== waiting));
+  const call = $derived(live.find((c) => c.state !== "held") ?? live.at(-1) ?? null);
+  const other = $derived(live.find((c) => c !== call) ?? null);
+  // Chat messages, oldest first, and how many are unread per peer.
+  let messages = $state<ChatMessage[]>([]);
+  let unread = $state<Record<string, number>>({});
+  let chatPeer = $state<string | null>(null);
+  const unreadTotal = $derived(Object.values(unread).reduce((sum, n) => sum + n, 0));
+  let voicemail = $state<{ waiting: boolean; new: number } | null>(null);
   /** Typing a number during a call: for a second call, or a transfer target. */
   let entry = $state<"add" | "transfer" | null>(null);
   let conference = $state(false);
@@ -98,6 +111,9 @@
   let error = $state("");
   let showAccount = $state(false);
 
+  const voicemailLabel = $derived(
+    !voicemail?.waiting ? "" : voicemail.new > 0 ? `Voicemail: ${voicemail.new} new` : "New voicemail",
+  );
   const regLabel = $derived(
     !sip.inTauri ? "Preview" : reg === "registered" ? accountLabel || account.split("@")[0] : REG_LABEL[reg],
   );
@@ -134,6 +150,28 @@
     return record.direction === "in" ? "Missed" : "No answer";
   }
 
+  // Looking at a conversation marks it read.
+  $effect(() => {
+    if (tab === "chats" && chatPeer && unread[chatPeer]) delete unread[chatPeer];
+  });
+
+  function onChatMessage(message: ChatMessage) {
+    messages.push(message);
+    if (tab !== "chats" || chatPeer !== message.peer) unread[message.peer] = (unread[message.peer] ?? 0) + 1;
+  }
+
+  function sendMessage(peer: string, text: string) {
+    run(async () => {
+      messages.push(await sip.messageSend(peer, text));
+    });
+  }
+
+  function deleteChat(peer: string) {
+    messages = messages.filter((m) => m.peer !== peer);
+    delete unread[peer];
+    run(() => sip.messagesClear(peer));
+  }
+
   $effect(() => {
     if (!calls.length) return;
     const timer = setInterval(() => (now = Date.now()), 1000);
@@ -149,6 +187,14 @@
         const tlsHint = savedAccount?.transport === "tls" && settings?.verifyTls && e.reason.includes("(503)");
         error = tlsHint ? "TLS certificate not trusted, or server unreachable" : e.reason;
       }
+      return;
+    }
+    if (e.type === "voicemail") {
+      voicemail = e;
+      return;
+    }
+    if (e.type === "messagefailed") {
+      error = `Message to ${nameFor(e.remote)} not delivered: ${e.reason}`;
       return;
     }
     if (e.type === "transfer") {
@@ -178,11 +224,13 @@
     if (!sip.inTauri) return;
     const unlisten = sip.onEvent(handleEvent);
     const unlistenLog = sip.onCallLogged((record) => logs.unshift(record));
+    const unlistenChat = sip.onChatMessage(onChatMessage);
     // Register the saved account only once events can be received.
     unlisten.then(() => run(restore));
     return () => {
       unlisten.then((stop) => stop());
       unlistenLog.then((stop) => stop());
+      unlistenChat.then((stop) => stop());
     };
   });
 
@@ -190,6 +238,7 @@
     settings = await sip.settingsGet();
     logs = await sip.callLogGet();
     contacts = await sip.contactsGet();
+    messages = await sip.messagesGet();
     const saved = await sip.accountGet();
     if (saved) await register({ ...saved, password: "" });
   }
@@ -439,7 +488,13 @@
             {conference ? "Conference" : CALL_LABEL[call.state]}{#if elapsed}<span class="timer">{elapsed}</span>{/if}
             {#if recording}<span class="rec">REC</span>{/if}
           </div>
-          {#if other && !conference}
+          {#if waiting}
+            <div class="waiting">
+              <span>{nameFor(waiting.remote)} is calling</span>
+              <button class="yes" title="Answer; the current call is put on hold" onclick={() => run(() => sip.answer(waiting!.id))}>Answer</button>
+              <button class="no" onclick={() => run(() => sip.hangup(waiting!.id))}>Decline</button>
+            </div>
+          {:else if other && !conference}
             <button class="parked" title="Switch to this call" onclick={swap}>
               {nameFor(other.remote)} · {CALL_LABEL[other.state]} · Swap
             </button>
@@ -454,7 +509,7 @@
             spellcheck="false"
           />
           <div class="state" class:error={!!error}>
-            {error || (entry && call ? `${nameFor(call.remote)} stays on the line` : dnd ? "Do Not Disturb is on" : " ")}
+            {error || (entry && call ? `${nameFor(call.remote)} stays on the line` : dnd ? "Do Not Disturb is on" : voicemailLabel || " ")}
           </div>
         {/if}
       </div>
@@ -530,7 +585,7 @@
               Merge
             </button>
           {:else}
-            <button class:on={entry === "add"} disabled={!connected} title="Call someone else; this call is put on hold" onclick={() => (entry = entry === "add" ? null : "add")}>
+            <button class:on={entry === "add"} disabled={!connected || !!waiting} title="Call someone else; this call is put on hold" onclick={() => (entry = entry === "add" ? null : "add")}>
               Add
             </button>
           {/if}
@@ -582,6 +637,16 @@
         <div class="empty"><Clock size={26} /><p>No calls yet</p></div>
       {/each}
     </section>
+  {:else if tab === "chats"}
+    <Chats
+      {messages}
+      {unread}
+      bind:peer={chatPeer}
+      {nameFor}
+      onsend={sendMessage}
+      ondelete={deleteChat}
+      oncall={(peer) => dial(peer)}
+    />
   {:else}
     <section class="list">
       <div class="toolbar">
@@ -613,6 +678,7 @@
       <button class:selected={tab === t.id} onclick={() => (tab = t.id)}>
         <t.icon size={17} />
         {t.label}
+        {#if t.id === "chats" && unreadTotal}<span class="count">{unreadTotal}</span>{/if}
       </button>
     {/each}
   </nav>
@@ -844,6 +910,36 @@
     border: 1px solid var(--border);
     border-radius: 999px;
   }
+  .waiting {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  .waiting span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .waiting button {
+    flex: none;
+    padding: 1px 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #fff;
+    border: none;
+    border-radius: 999px;
+  }
+  .waiting .yes {
+    background: var(--accent);
+  }
+  .waiting .no {
+    background: var(--danger);
+  }
   .state.error {
     color: var(--danger);
   }
@@ -975,158 +1071,10 @@
     border-color: transparent;
   }
 
-  .list {
-    display: flex;
-    flex-direction: column;
-    padding: 4px 8px;
-    overflow-y: auto;
-  }
-  .toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding: 2px 6px 6px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--muted);
-  }
-  .toolbar input {
-    flex: 1;
-    min-width: 0;
-    height: 30px;
-    padding: 0 10px;
-    font-size: 12.5px;
-    color: var(--text);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    outline-color: var(--accent);
-    user-select: text;
-  }
-  .toolbar button {
-    padding: 3px 8px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--muted);
-    background: none;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-  }
-  .toolbar .add {
-    flex: none;
-    width: 30px;
-    height: 30px;
-    display: grid;
-    place-items: center;
-    padding: 0;
-    color: #fff;
-    background: var(--brand-gradient);
-    border: none;
-  }
-  .item,
-  .item .open {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    text-align: left;
-    background: none;
-    border: none;
-  }
-  .item {
-    width: 100%;
-    padding: 7px 6px;
-    border-radius: 10px;
-  }
-  .item .open {
-    flex: 1;
-    min-width: 0;
-    padding: 0;
-  }
-  .item:hover:not(:disabled) {
-    background: var(--surface);
-  }
-  .badge {
-    flex: none;
-    width: 30px;
-    height: 30px;
-    display: grid;
-    place-items: center;
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--muted);
-    background: var(--key-press);
-    border-radius: 50%;
-  }
-  .badge.in {
-    color: var(--accent-deep);
-    background: var(--accent-soft);
-  }
-  .badge.missed {
-    color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 14%, transparent);
-  }
-  .who {
-    flex: 1;
-    min-width: 0;
-    display: grid;
-  }
-  .title,
-  .sub {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .title {
-    font-size: 13px;
-    font-weight: 600;
-  }
-  .title.missed {
-    color: var(--danger);
-  }
-  .sub,
-  .item time {
-    font-size: 11px;
-    color: var(--muted);
-  }
-  .item time {
-    flex: none;
-  }
-  .edit {
-    flex: none;
-    width: 28px;
-    height: 28px;
-    display: grid;
-    place-items: center;
-    padding: 0;
-    color: var(--muted);
-    background: none;
-    border: none;
-    border-radius: 8px;
-  }
-  .edit:hover {
-    color: var(--text);
-    background: var(--key-press);
-  }
-  .empty {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    color: var(--muted);
-  }
-  .empty p {
-    margin: 0;
-    font-size: 12px;
-    font-weight: 500;
-  }
-
   nav {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    padding: 4px 8px 6px;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 4px 4px 6px;
     background: var(--surface);
     border-top: 1px solid var(--border);
   }
@@ -1142,6 +1090,14 @@
     background: none;
     border: none;
     border-radius: 10px;
+  }
+  nav button {
+    position: relative;
+  }
+  nav .count {
+    position: absolute;
+    top: 4px;
+    left: calc(50% + 6px);
   }
   nav button.selected {
     color: var(--accent);

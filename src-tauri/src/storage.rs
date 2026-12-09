@@ -17,6 +17,10 @@ pub const ACCOUNT_FILE: &str = "account.json";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const CALL_LOG_FILE: &str = "call-log.json";
 pub const CONTACTS_FILE: &str = "contacts.json";
+pub const MESSAGES_FILE: &str = "messages.json";
+
+/// Oldest chat messages are dropped beyond this.
+pub const MAX_MESSAGES: usize = 2000;
 
 const CREDENTIAL_SERVICE: &str = "Talk SIP";
 
@@ -40,6 +44,8 @@ pub struct Settings {
     pub ice: bool,
     /// Enabled codec ids, preferred first; empty keeps the engine's defaults.
     pub codecs: Vec<String>,
+    /// WAV file to ring with; `None` uses the built-in ring.
+    pub ringtone: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +53,40 @@ pub struct Contact {
     pub name: String,
     /// A number, or a full SIP address such as `alice@example.com`.
     pub number: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// The other party: a number or SIP address.
+    pub peer: String,
+    pub outgoing: bool,
+    pub text: String,
+    /// Unix time in milliseconds.
+    pub at: u64,
+}
+
+impl ChatMessage {
+    pub fn now(peer: String, outgoing: bool, text: String) -> Self {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        Self {
+            peer,
+            outgoing,
+            text,
+            at,
+        }
+    }
+}
+
+/// Appends a chat message to the saved history, oldest first.
+pub fn append_message(app: &AppHandle, message: &ChatMessage) -> SipResult<()> {
+    let mut all: Vec<ChatMessage> = load(app, MESSAGES_FILE).unwrap_or_default();
+    all.push(message.clone());
+    if all.len() > MAX_MESSAGES {
+        all.drain(..all.len() - MAX_MESSAGES);
+    }
+    save(app, MESSAGES_FILE, &all)
 }
 
 impl Default for Settings {
@@ -62,6 +102,7 @@ impl Default for Settings {
             stun_server: String::new(),
             ice: false,
             codecs: Vec::new(),
+            ringtone: None,
         }
     }
 }

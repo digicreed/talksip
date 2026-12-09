@@ -13,7 +13,18 @@ extern "C" {
 #endif
 
 /* For TS_EVENT_TRANSFER, state is 1 when the transfer succeeded, else 0. */
-enum { TS_EVENT_REGISTRATION = 0, TS_EVENT_CALL = 1, TS_EVENT_TRANSFER = 2 };
+/* TS_EVENT_VOICEMAIL: state is 1 when messages are waiting, code is the
+ * number of new ones (0 if the server did not say).
+ * TS_EVENT_MESSAGE: remote is the sender, text the body.
+ * TS_EVENT_MESSAGE_FAILED: remote is the recipient, code/reason the error. */
+enum {
+    TS_EVENT_REGISTRATION = 0,
+    TS_EVENT_CALL = 1,
+    TS_EVENT_TRANSFER = 2,
+    TS_EVENT_VOICEMAIL = 3,
+    TS_EVENT_MESSAGE = 4,
+    TS_EVENT_MESSAGE_FAILED = 5
+};
 enum { TS_REG_UNREGISTERED = 0, TS_REG_REGISTERED = 1, TS_REG_FAILED = 2 };
 enum {
     TS_CALL_CALLING = 0,
@@ -31,6 +42,7 @@ typedef struct ts_event {
     int code;         /* SIP status code, 0 if none */
     char remote[256]; /* call events: remote party as sent by the peer */
     char reason[128]; /* failure or hangup reason, may be empty */
+    char text[1024];  /* message events: the text, truncated if longer */
 } ts_event;
 
 /* Invoked on pjsip worker threads. Must not block or call back into ts_*. */
@@ -86,10 +98,19 @@ int ts_codec_count(void);
 int ts_codec_info(int index, char *id, int len, int *priority);
 int ts_codec_set_priority(const char *id, int priority);
 
+/* Sends a text message (SIP MESSAGE). Failures arrive later as
+ * TS_EVENT_MESSAGE_FAILED. */
+int ts_send_message(const char *uri, const char *text);
+
+/* Plays a 16-bit PCM WAV file, looped, instead of the built-in ring.
+ * An empty path restores the built-in ring. */
+int ts_set_ringtone(const char *path);
+
 /* Audio devices. Indexes are only stable until the device list changes. */
 int ts_audio_device_count(void);
-int ts_audio_device_info(int index, char *name, int len, int *inputs,
-                         int *outputs);
+/* driver receives the audio backend's name, for example "WMME" or "WASAPI". */
+int ts_audio_device_info(int index, char *name, int len, char *driver,
+                         int driver_len, int *inputs, int *outputs);
 /* Pass -1 for the system default. */
 int ts_set_audio_devices(int capture, int playback);
 /* 1.0 is unchanged, 0.0 is silent (a mic level of 0 mutes). */

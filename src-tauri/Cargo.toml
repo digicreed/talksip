@@ -19,6 +19,7 @@ cc = "1"
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 keyring = { version = "3", features = ["windows-native"] }
 serde = { version = "1", features = ["derive"] }

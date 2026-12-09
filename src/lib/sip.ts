@@ -19,7 +19,9 @@ export interface AccountConfig {
 export type SipEvent =
   | { type: "registration"; state: RegState; account: string; reason: string | null }
   | { type: "call"; id: number; state: CallState; remote: string }
-  | { type: "transfer"; id: number; ok: boolean; reason: string | null };
+  | { type: "transfer"; id: number; ok: boolean; reason: string | null }
+  | { type: "voicemail"; waiting: boolean; new: number }
+  | { type: "messagefailed"; remote: string; reason: string };
 
 /** False when the UI is opened in a plain browser instead of the Tauri window. */
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -59,7 +61,28 @@ export interface Settings {
   ice: boolean;
   /** Enabled codec ids, preferred first; empty keeps the engine's defaults. */
   codecs: string[];
+  /** Path of a WAV file to ring with; null for the built-in ring. */
+  ringtone: string | null;
 }
+
+export interface ChatMessage {
+  /** The other party: a number or SIP address. */
+  peer: string;
+  outgoing: boolean;
+  text: string;
+  /** Unix time in milliseconds. */
+  at: number;
+}
+
+/** Every saved chat message, oldest first. */
+export const messagesGet = () => invoke<ChatMessage[]>("messages_get");
+/** Sends and saves a text message; resolves to the saved message. */
+export const messageSend = (peer: string, text: string) => invoke<ChatMessage>("message_send", { peer, text });
+export const messagesClear = (peer: string) => invoke<void>("messages_clear", { peer });
+export const onChatMessage = (handler: (message: ChatMessage) => void): Promise<UnlistenFn> =>
+  listen<ChatMessage>("chat-message", (e) => handler(e.payload));
+/** Opens a file dialog for a WAV ringtone; null when cancelled. */
+export const ringtonePick = () => invoke<string | null>("ringtone_pick");
 
 export interface Codec {
   /** For example "PCMU/8000/1". */
