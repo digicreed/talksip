@@ -36,7 +36,10 @@ jobs:
         id: pjsip
         uses: actions/cache@v4
         with:
-          path: third_party/pjsip-install
+          # PJSIP's link list points into the Opus install as well.
+          path: |
+            third_party/pjsip-install
+            third_party/opus-install
           key: pjsip-${{ runner.os }}-${{ hashFiles('scripts/build-pjsip.ps1') }}
       - name: Build PJSIP
         if: steps.pjsip.outputs.cache-hit != 'true'

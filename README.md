@@ -37,8 +37,13 @@ then "Run anyway". Passing `-Thumbprint` signs it with a certificate from
 your certificate store.
 
 The [Release build](.github/workflows/release.yml) workflow builds the same
-installer on GitHub's machines, for version tags and on request. It is the
-route to a trusted signature: see the
+installer on GitHub's machines, for version tags and on request.
+
+## Code signing policy
+
+Talk SIP has applied for free code signing from SignPath Foundation; until
+that is granted, releases are not code signed. Who can approve a release,
+what gets signed and what the app sends over the network are set out in the
 [code signing policy](docs/CODE_SIGNING_POLICY.md).
 
 ## Stack

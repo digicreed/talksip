@@ -34,9 +34,10 @@ if ($LASTEXITCODE) { throw 'opus install failed' }
 
 # Audio only. Codecs: Opus, G.711, G.722, GSM, iLBC and Speex. The C++
 # backends add WASAPI audio devices and WebRTC echo cancellation. TLS uses
-# Windows Schannel, so there is no OpenSSL dependency.
+# Windows Schannel and SRTP its own ciphers, so OpenSSL is never linked,
+# even on a machine that has it installed.
 cmake -S $src -B $build -G 'Visual Studio 17 2022' -A x64 `
-    -DPJ_WITH_CXX=ON -DPJ_BUILD_APPS=OFF -DPJMEDIA_WITH_VIDEO=OFF -DBUILD_TESTING=OFF -DPJLIB_WITH_SSL=schannel `
+    -DPJ_WITH_CXX=ON -DPJ_BUILD_APPS=OFF -DPJMEDIA_WITH_VIDEO=OFF -DBUILD_TESTING=OFF -DPJLIB_WITH_SSL=schannel -DSRTP_WITH_OPENSSL=OFF `
     -DPJMEDIA_WITH_OPUS_CODEC=ON -DPJMEDIA_WITH_AUDIODEV_WASAPI=ON `
     "-DCMAKE_PREFIX_PATH=$opusInstall" "-DOPUS_INCLUDE_DIR=$opusInstall\include" "-DOPUS_LIBRARY=$opusInstall\lib\opus.lib" `
     "-DCMAKE_INSTALL_PREFIX=$install"
