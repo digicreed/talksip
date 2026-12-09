@@ -7,8 +7,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Mutex;
 
 use super::{
-    AccountConfig, AudioDevice, CallId, CallState, EventSink, MediaEncryption, RegState, SipEngine,
-    SipEvent, SipResult, Transport,
+    AccountConfig, AudioDevice, CallId, CallState, Codec, EventSink, MediaEncryption, RegState,
+    SipEngine, SipEvent, SipResult, Transport,
 };
 
 /// Mirrors `ts_event` in `talksip_pj.h`.
@@ -28,7 +28,8 @@ const TS_EVENT_TRANSFER: c_int = 2;
 type EventCallback = extern "C" fn(*const TsEvent, *mut c_void);
 
 unsafe extern "C" {
-    fn ts_init(null_audio: c_int, cb: EventCallback, user: *mut c_void) -> c_int;
+    fn ts_init(null_audio: c_int, verify_tls: c_int, cb: EventCallback, user: *mut c_void)
+    -> c_int;
     fn ts_shutdown();
     #[cfg(test)]
     fn ts_local_port() -> c_int;
@@ -38,6 +39,7 @@ unsafe extern "C" {
         username: *const c_char,
         password: *const c_char,
         srtp: c_int,
+        ice: c_int,
     ) -> c_int;
     fn ts_has_tls() -> c_int;
     fn ts_unregister() -> c_int;
@@ -55,6 +57,10 @@ unsafe extern "C" {
     fn ts_set_auto_answer(enabled: c_int);
     #[cfg(test)]
     fn ts_set_single_call(enabled: c_int);
+    fn ts_set_stun(server: *const c_char) -> c_int;
+    fn ts_codec_count() -> c_int;
+    fn ts_codec_info(index: c_int, id: *mut c_char, len: c_int, priority: *mut c_int) -> c_int;
+    fn ts_codec_set_priority(id: *const c_char, priority: c_int) -> c_int;
     fn ts_audio_device_count() -> c_int;
     fn ts_audio_device_info(
         index: c_int,
@@ -171,23 +177,34 @@ pub struct PjsipEngine {
     account: Option<Account>,
     /// Set when running on the silent test device, which must stay selected.
     null_audio: bool,
+    ice: bool,
 }
 
 impl PjsipEngine {
     /// Starts pjsua. `null_audio` replaces the sound card with a silent
-    /// device, for tests and machines without audio hardware.
-    pub fn start(sink: EventSink, null_audio: bool) -> SipResult<Self> {
+    /// device, for tests and machines without audio hardware. `verify_tls`
+    /// makes TLS registrations fail unless the server's certificate is
+    /// trusted and matches its name.
+    pub fn start(sink: EventSink, null_audio: bool, verify_tls: bool) -> SipResult<Self> {
         // pjsua keeps calling back until shutdown, so the sink it holds is
         // leaked rather than tied to this value's lifetime.
         let user = Box::into_raw(Box::new(sink.clone())) as *mut c_void;
         // SAFETY: `on_event` matches the shim's callback type and `user`
         // stays valid for the rest of the process.
-        check(unsafe { ts_init(c_int::from(null_audio), on_event, user) })
-            .map_err(|e| format!("Could not start the SIP engine: {e}"))?;
+        check(unsafe {
+            ts_init(
+                c_int::from(null_audio),
+                c_int::from(verify_tls),
+                on_event,
+                user,
+            )
+        })
+        .map_err(|e| format!("Could not start the SIP engine: {e}"))?;
         Ok(Self {
             sink,
             account: None,
             null_audio,
+            ice: false,
         })
     }
 
@@ -271,6 +288,7 @@ impl SipEngine for PjsipEngine {
                 user.as_ptr(),
                 password.as_ptr(),
                 srtp,
+                c_int::from(self.ice),
             )
         });
         match &result {
@@ -372,6 +390,57 @@ impl SipEngine for PjsipEngine {
     fn set_auto_answer(&mut self, enabled: bool) {
         // SAFETY: sets a flag in the shim.
         unsafe { ts_set_auto_answer(c_int::from(enabled)) }
+    }
+
+    fn set_ice(&mut self, enabled: bool) {
+        self.ice = enabled;
+    }
+
+    fn set_stun(&mut self, server: &str) -> SipResult<()> {
+        let server = c_string(server.trim())?;
+        // SAFETY: `server` is a valid C string; pjsua copies it.
+        check(unsafe { ts_set_stun(server.as_ptr()) })
+            .map_err(|e| format!("Could not set the STUN server: {e}"))
+    }
+
+    fn codecs(&self) -> Vec<Codec> {
+        // SAFETY: no arguments; returns 0 when pjsua is not running.
+        let count = unsafe { ts_codec_count() };
+        (0..count)
+            .filter_map(|index| {
+                let mut id = [0 as c_char; 64];
+                let mut priority = 0;
+                // SAFETY: the buffer and the out pointer are valid for the call.
+                let status = unsafe {
+                    ts_codec_info(index, id.as_mut_ptr(), id.len() as c_int, &mut priority)
+                };
+                (status == 0).then(|| Codec {
+                    id: field(&id),
+                    enabled: priority > 0,
+                })
+            })
+            .collect()
+    }
+
+    fn set_codecs(&mut self, enabled: &[String]) -> SipResult<()> {
+        if enabled.is_empty() {
+            return Ok(());
+        }
+        let known = self.codecs();
+        if !known.iter().any(|c| enabled.contains(&c.id)) {
+            return Err("Enable at least one codec".into());
+        }
+        for codec in &known {
+            // Earlier in the list means preferred; 0 disables.
+            let priority = enabled
+                .iter()
+                .position(|id| *id == codec.id)
+                .map_or(0, |rank| 250 - rank.min(200) as c_int);
+            let id = c_string(&codec.id)?;
+            // SAFETY: `id` is a valid C string.
+            check(unsafe { ts_codec_set_priority(id.as_ptr(), priority) })?;
+        }
+        Ok(())
     }
 
     fn audio_devices(&self) -> Vec<AudioDevice> {
@@ -508,7 +577,27 @@ mod tests {
         let sink: EventSink = Arc::new(move |event| {
             let _ = tx.lock().unwrap().send(event);
         });
-        let mut engine = PjsipEngine::start(sink, true).expect("pjsua starts");
+        // TALKSIP_TEST_TLS_VERIFY=1 turns certificate checks on, to confirm
+        // the self-signed test registrar is then refused.
+        let verify_tls = std::env::var("TALKSIP_TEST_TLS_VERIFY").is_ok();
+        let mut engine = PjsipEngine::start(sink, true, verify_tls).expect("pjsua starts");
+
+        // Codecs: G.711 is always built in; keep only two, A-law first.
+        let all = engine.codecs();
+        assert!(all.iter().any(|c| c.id == "PCMU/8000/1"), "got {all:?}");
+        assert!(engine.set_codecs(&["nope/1/1".into()]).is_err());
+        engine
+            .set_codecs(&["PCMA/8000/1".into(), "PCMU/8000/1".into()])
+            .expect("codecs set");
+        let enabled: Vec<String> = engine
+            .codecs()
+            .into_iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(enabled, ["PCMA/8000/1", "PCMU/8000/1"]);
+        engine.set_stun("").expect("stun off");
+        engine.set_ice(true);
         // A loopback call is two calls in one instance.
         // SAFETY: sets a flag in the shim.
         unsafe { ts_set_single_call(0) };
@@ -663,9 +752,25 @@ mod tests {
                     media_encryption: MediaEncryption::Mandatory,
                 })
                 .expect("register over TLS");
-            wait_reg(RegState::Registered);
-            engine.unregister().expect("unregister");
-            wait_reg(RegState::Unregistered);
+            if verify_tls {
+                // wait_reg would panic on Failed, which is what we want here.
+                loop {
+                    let event = rx
+                        .recv_timeout(Duration::from_secs(15))
+                        .expect("timed out waiting for the TLS registration to fail");
+                    if let SipEvent::Registration { state, reason, .. } = event
+                        && state != RegState::Registering
+                    {
+                        assert_eq!(state, RegState::Failed, "untrusted certificate accepted");
+                        println!("TLS registration refused as expected: {reason:?}");
+                        break;
+                    }
+                }
+            } else {
+                wait_reg(RegState::Registered);
+                engine.unregister().expect("unregister");
+                wait_reg(RegState::Unregistered);
+            }
         }
 
         engine.shutdown();

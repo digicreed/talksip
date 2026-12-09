@@ -144,7 +144,11 @@
     if (e.type === "registration") {
       reg = e.state;
       account = e.account;
-      if (e.reason) error = e.reason;
+      if (e.reason) {
+        // A refused certificate only surfaces as a generic transport failure.
+        const tlsHint = savedAccount?.transport === "tls" && settings?.verifyTls && e.reason.includes("(503)");
+        error = tlsHint ? "TLS certificate not trusted, or server unreachable" : e.reason;
+      }
       return;
     }
     if (e.type === "transfer") {
@@ -335,9 +339,14 @@
   }
 
   function saveSettings(next: Settings) {
+    // ICE and STUN are fixed when an account registers.
+    const natChanged = !!settings && (settings.ice !== next.ice || settings.stunServer !== next.stunServer);
     showSettings = false;
     settings = next;
-    run(() => sip.settingsSet(next));
+    run(async () => {
+      await sip.settingsSet(next);
+      if (natChanged && savedAccount && !calls.length) await register(savedAccount);
+    });
   }
 
   function toggleAlwaysOnTop() {

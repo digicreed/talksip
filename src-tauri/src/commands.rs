@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::history::CallRecord;
-use crate::sip::{AccountConfig, AudioDevice, CallId, SipEngine, SipResult};
+use crate::sip::{AccountConfig, AudioDevice, CallId, Codec, SipEngine, SipResult};
 use crate::state::AppState;
 use crate::storage::{
     self, ACCOUNT_FILE, CALL_LOG_FILE, CONTACTS_FILE, Contact, SETTINGS_FILE, Settings,
@@ -29,6 +29,14 @@ pub fn apply_audio(engine: &mut dyn SipEngine, settings: &Settings, muted: bool)
         settings.mic_device.as_deref(),
         settings.speaker_device.as_deref(),
     )
+}
+
+/// Pushes NAT and codec choices into the engine. ICE and STUN take effect
+/// at the next registration.
+pub fn apply_network(engine: &mut dyn SipEngine, settings: &Settings) -> SipResult<()> {
+    engine.set_ice(settings.ice);
+    engine.set_codecs(&settings.codecs)?;
+    engine.set_stun(&settings.stun_server)
 }
 
 /// The saved account, without its password.
@@ -200,6 +208,11 @@ pub fn audio_devices(state: State<'_, AppState>) -> SipResult<Vec<AudioDevice>> 
 }
 
 #[tauri::command]
+pub fn codecs(state: State<'_, AppState>) -> SipResult<Vec<Codec>> {
+    Ok(engine(&state)?.codecs())
+}
+
+#[tauri::command]
 pub fn settings_get(app: AppHandle, state: State<'_, AppState>) -> SipResult<Settings> {
     let mut settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     settings.run_at_startup = app.autolaunch().is_enabled().unwrap_or(false);
@@ -232,7 +245,9 @@ pub fn settings_set(
     }
 
     let muted = state.muted.load(Ordering::Relaxed);
-    apply_audio(engine(&state)?.as_mut(), &settings, muted)
+    let mut engine = engine(&state)?;
+    apply_network(engine.as_mut(), &settings)?;
+    apply_audio(engine.as_mut(), &settings, muted)
 }
 
 /// Finished calls, newest first.

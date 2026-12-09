@@ -24,12 +24,14 @@ const CALL_LOGGED_EVENT: &str = "call-logged";
 const MINIMIZED_ARG: &str = "--minimized";
 
 #[cfg(has_pjsip)]
-fn create_engine(sink: EventSink) -> sip::SipResult<Box<dyn SipEngine>> {
-    Ok(Box::new(sip::pjsip::PjsipEngine::start(sink, false)?))
+fn create_engine(sink: EventSink, verify_tls: bool) -> sip::SipResult<Box<dyn SipEngine>> {
+    Ok(Box::new(sip::pjsip::PjsipEngine::start(
+        sink, false, verify_tls,
+    )?))
 }
 
 #[cfg(not(has_pjsip))]
-fn create_engine(sink: EventSink) -> sip::SipResult<Box<dyn SipEngine>> {
+fn create_engine(sink: EventSink, _verify_tls: bool) -> sip::SipResult<Box<dyn SipEngine>> {
     Ok(Box::new(sip::mock::MockEngine::new(sink)))
 }
 
@@ -114,7 +116,10 @@ pub fn run() {
             });
 
             let settings: Settings = storage::load(app.handle(), SETTINGS_FILE).unwrap_or_default();
-            let mut engine = create_engine(sink)?;
+            let mut engine = create_engine(sink, settings.verify_tls)?;
+            if let Err(e) = commands::apply_network(engine.as_mut(), &settings) {
+                eprintln!("could not apply network settings: {e}");
+            }
             // A device that has since been unplugged must not stop the app.
             if let Err(e) = commands::apply_audio(engine.as_mut(), &settings, false) {
                 eprintln!("could not apply audio settings: {e}");
@@ -157,6 +162,7 @@ pub fn run() {
             commands::set_auto_answer,
             commands::set_mute,
             commands::audio_devices,
+            commands::codecs,
             commands::settings_get,
             commands::settings_set,
             commands::call_log_get,

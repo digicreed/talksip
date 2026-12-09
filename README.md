@@ -2,15 +2,17 @@
 
 A lightweight, open-source SIP softphone for the desktop, by Talkloop.
 
-> **Status: Phase 4.** Talk SIP registers with a SIP server and makes and
+> **Status: Phase 5.** Talk SIP registers with a SIP server and makes and
 > receives audio calls through PJSIP over UDP, TCP or TLS, with optional SRTP,
 > hold, mute, DTMF, DND, auto answer, blind and attended transfer, three-way
 > conference and call recording (WAV). The account is saved (password in
 > Windows Credential Manager) and re-registered on launch. It rings on
 > incoming and outgoing calls, lets you pick audio devices and levels, lives
 > in the system tray and can start with Windows. Calls are logged across
-> restarts and there is a simple contact list. Not there yet: TLS certificate
-> verification, Opus, custom ringtones, and the rest of the checklist below.
+> restarts and there is a simple contact list. Network settings cover STUN,
+> ICE, codec choice and order, and optional TLS certificate verification
+> (off by default, so self-signed PBXs keep working). Not there yet: Opus,
+> custom ringtones, an installer, and the rest of the checklist below.
 
 ## Stack
 
@@ -55,7 +57,7 @@ and set `TALKSIP_TEST_TLS_PORT=5061`. Without it, the build prints a warning and
 2. ~~Audio devices and volume, ring tones, tray, saved account~~ (done)
 3. ~~Persistent call log and contacts~~ (done; stored as JSON files)
 4. ~~Hold, transfer, conference, recording, DND, auto-answer~~ (done)
-5. TLS/SRTP, NAT traversal, PBX interop testing
+5. ~~TLS verification, SRTP, STUN/ICE, codec selection~~ (done; interop testing against real PBXs still open)
 6. Signed installer and auto-update
 
 ## MicroSIP parity checklist

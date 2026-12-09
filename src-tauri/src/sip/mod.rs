@@ -53,6 +53,14 @@ pub struct AccountConfig {
     pub media_encryption: MediaEncryption,
 }
 
+/// An audio codec the engine can offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Codec {
+    /// For example `PCMU/8000/1`.
+    pub id: String,
+    pub enabled: bool,
+}
+
 /// A sound device as listed by the engine.
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioDevice {
@@ -151,6 +159,21 @@ pub trait SipEngine: Send {
         Err(UNSUPPORTED.into())
     }
     fn stop_recording(&mut self) {}
+    /// Whether accounts registered from now on use ICE for media.
+    fn set_ice(&mut self, _enabled: bool) {}
+    /// STUN server for media (`host` or `host:port`); empty turns it off.
+    fn set_stun(&mut self, _server: &str) -> SipResult<()> {
+        Ok(())
+    }
+    /// Every codec, in the order it is offered; disabled ones last.
+    fn codecs(&self) -> Vec<Codec> {
+        Vec::new()
+    }
+    /// Enables exactly these codecs, preferred first. An empty list keeps
+    /// the engine's own choice.
+    fn set_codecs(&mut self, _enabled: &[String]) -> SipResult<()> {
+        Ok(())
+    }
     fn audio_devices(&self) -> Vec<AudioDevice> {
         Vec::new()
     }

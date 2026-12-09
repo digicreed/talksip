@@ -52,7 +52,23 @@ export interface Settings {
   speakerVolume: number;
   alwaysOnTop: boolean;
   runAtStartup: boolean;
+  /** Refuse TLS servers with an untrusted certificate. Read at startup. */
+  verifyTls: boolean;
+  /** "host" or "host:port"; empty for none. */
+  stunServer: string;
+  ice: boolean;
+  /** Enabled codec ids, preferred first; empty keeps the engine's defaults. */
+  codecs: string[];
 }
+
+export interface Codec {
+  /** For example "PCMU/8000/1". */
+  id: string;
+  enabled: boolean;
+}
+
+/** Every codec in the order it is offered, disabled ones last. */
+export const codecs = () => invoke<Codec[]>("codecs");
 
 /** The saved account. The core never returns the password. */
 export const accountGet = () => invoke<Omit<AccountConfig, "password"> | null>("account_get");

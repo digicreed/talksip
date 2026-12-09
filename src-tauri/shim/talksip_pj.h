@@ -36,7 +36,9 @@ typedef struct ts_event {
 /* Invoked on pjsip worker threads. Must not block or call back into ts_*. */
 typedef void (*ts_event_cb)(const ts_event *event, void *user);
 
-int ts_init(int null_audio, ts_event_cb cb, void *user);
+/* verify_tls: refuse TLS servers whose certificate is not trusted by the
+ * system or does not match the server name. Fixed until shutdown. */
+int ts_init(int null_audio, int verify_tls, ts_event_cb cb, void *user);
 void ts_shutdown(void);
 /* Bound UDP port of the SIP transport, or 0 if not running. */
 int ts_local_port(void);
@@ -49,7 +51,7 @@ enum { TS_SRTP_DISABLED = 0, TS_SRTP_OPTIONAL = 1, TS_SRTP_MANDATORY = 2 };
 
 /* Replaces any existing account. Result arrives as a registration event. */
 int ts_register(const char *id, const char *reg_uri, const char *username,
-                const char *password, int srtp);
+                const char *password, int srtp, int ice);
 int ts_unregister(void);
 
 int ts_make_call(const char *uri, int *call_id);
@@ -73,6 +75,16 @@ int ts_set_conference(int enabled);
  * until the last call ends. */
 int ts_record_start(const char *path);
 void ts_record_stop(void);
+
+/* STUN server ("host" or "host:port") used to find the public address for
+ * media; an empty string turns STUN off. Takes effect at the next
+ * ts_register(). */
+int ts_set_stun(const char *server);
+
+/* Codecs, in the order they are offered. Priority 0 means disabled. */
+int ts_codec_count(void);
+int ts_codec_info(int index, char *id, int len, int *priority);
+int ts_codec_set_priority(const char *id, int priority);
 
 /* Audio devices. Indexes are only stable until the device list changes. */
 int ts_audio_device_count(void);

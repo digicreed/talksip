@@ -32,6 +32,14 @@ pub struct Settings {
     pub always_on_top: bool,
     /// Mirrors the OS autostart entry rather than the saved file.
     pub run_at_startup: bool,
+    /// Refuse TLS servers with an untrusted or mismatched certificate.
+    /// Read once at startup.
+    pub verify_tls: bool,
+    /// `host` or `host:port`; empty for none.
+    pub stun_server: String,
+    pub ice: bool,
+    /// Enabled codec ids, preferred first; empty keeps the engine's defaults.
+    pub codecs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +58,10 @@ impl Default for Settings {
             speaker_volume: 1.0,
             always_on_top: false,
             run_at_startup: false,
+            verify_tls: false,
+            stun_server: String::new(),
+            ice: false,
+            codecs: Vec::new(),
         }
     }
 }

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import * as sip from "$lib/sip";
-  import type { AudioDevice, Settings } from "$lib/sip";
+  import type { AudioDevice, Codec, Settings } from "$lib/sip";
+  import { ChevronDown, ChevronUp } from "@lucide/svelte";
 
   let {
     initial,
@@ -16,18 +17,52 @@
   // A copy, so Cancel discards the changes.
   let settings = $state<Settings>({ ...untrack(() => initial) });
   let devices = $state<AudioDevice[]>([]);
+  // Offered top to bottom; unticked ones are never used.
+  let codecs = $state<Codec[]>([]);
+  const verifyTlsAtStart = untrack(() => initial.verifyTls);
+
+  const CODEC_NAMES: Record<string, string> = {
+    PCMU: "G.711 µ-law",
+    PCMA: "G.711 A-law",
+    G722: "G.722 (HD)",
+    GSM: "GSM",
+    iLBC: "iLBC",
+    speex: "Speex",
+    opus: "Opus",
+  };
+
+  function codecName(id: string) {
+    const [name, rate] = id.split("/");
+    const label = CODEC_NAMES[name] ?? name;
+    // Only Speex comes in several rates, so only it needs one shown.
+    return name === "speex" ? `${label} ${Number(rate) / 1000} kHz` : label;
+  }
+
+  function moveCodec(index: number, by: number) {
+    const to = index + by;
+    if (to < 0 || to >= codecs.length) return;
+    [codecs[index], codecs[to]] = [codecs[to], codecs[index]];
+  }
 
   const inputs = $derived(devices.filter((d) => d.input));
   const outputs = $derived(devices.filter((d) => d.output));
   const percent = (level: number) => `${Math.round(level * 100)}%`;
 
   onMount(async () => {
-    if (sip.inTauri) devices = await sip.audioDevices();
+    if (!sip.inTauri) return;
+    devices = await sip.audioDevices();
+    codecs = await sip.codecs();
   });
+
+  const anyCodec = $derived(!codecs.length || codecs.some((c) => c.enabled));
 
   function submit(e: SubmitEvent) {
     e.preventDefault();
-    onsave({ ...settings });
+    onsave({
+      ...settings,
+      stunServer: settings.stunServer.trim(),
+      codecs: codecs.filter((c) => c.enabled).map((c) => c.id),
+    });
   }
 </script>
 
@@ -72,9 +107,45 @@
       <input type="checkbox" bind:checked={settings.runAtStartup} /> Start with Windows, in the tray
     </label>
 
+    <h3>Network</h3>
+    <label>
+      STUN server
+      <input bind:value={settings.stunServer} placeholder="None" autocomplete="off" spellcheck="false" />
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={settings.ice} /> Use ICE to get audio through NAT
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={settings.verifyTls} /> Verify the server's TLS certificate
+    </label>
+    {#if settings.verifyTls !== verifyTlsAtStart}
+      <p class="note">Certificate checking changes when Talk SIP is next started.</p>
+    {/if}
+
+    {#if codecs.length}
+      <h3>Codecs</h3>
+      <ul>
+        {#each codecs as codec, index (codec.id)}
+          <li>
+            <label class="check">
+              <input type="checkbox" bind:checked={codec.enabled} />
+              {codecName(codec.id)}
+            </label>
+            <button type="button" title="Prefer more" disabled={index === 0} onclick={() => moveCodec(index, -1)}>
+              <ChevronUp size={14} />
+            </button>
+            <button type="button" title="Prefer less" disabled={index === codecs.length - 1} onclick={() => moveCodec(index, 1)}>
+              <ChevronDown size={14} />
+            </button>
+          </li>
+        {/each}
+      </ul>
+      {#if !anyCodec}<p class="note warn">Tick at least one codec.</p>{/if}
+    {/if}
+
     <div class="actions">
       <button type="button" class="ghost" onclick={onclose}>Cancel</button>
-      <button type="submit" class="primary">Save</button>
+      <button type="submit" class="primary" disabled={!anyCodec}>Save</button>
     </div>
   </form>
 </div>
@@ -99,6 +170,53 @@
     font-size: 12.5px;
     font-weight: 500;
     color: var(--text);
+  }
+  h3 {
+    margin: 6px 0 0;
+    padding-top: 8px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    border-top: 1px solid var(--border);
+  }
+  .note {
+    margin: 0;
+    font-size: 11px;
+  }
+  .note.warn {
+    color: var(--danger);
+  }
+  ul {
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 2px;
+    list-style: none;
+  }
+  li {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  li .check {
+    flex: 1;
+  }
+  li button {
+    width: 24px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: var(--muted);
+    background: none;
+    border: none;
+    border-radius: 6px;
+  }
+  li button:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--key-press);
   }
   .check input {
     width: 15px;

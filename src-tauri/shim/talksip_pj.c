@@ -27,6 +27,7 @@ typedef struct ts_tone {
 } ts_tone;
 
 static pj_bool_t g_conference;
+static pj_bool_t g_use_stun;
 static pjsua_recorder_id g_rec = PJSUA_INVALID_ID;
 static pj_pool_t *g_pool;
 static ts_tone g_ringback = {NULL, PJSUA_INVALID_ID, PJ_FALSE}; /* outgoing */
@@ -317,7 +318,7 @@ static void on_reg_state2(pjsua_acc_id acc_id, pjsua_reg_info *info)
     g_cb(&ev, g_user);
 }
 
-int ts_init(int null_audio, ts_event_cb cb, void *user)
+int ts_init(int null_audio, int verify_tls, ts_event_cb cb, void *user)
 {
     pjsua_config cfg;
     pjsua_logging_config log_cfg;
@@ -368,9 +369,11 @@ int ts_init(int null_audio, ts_event_cb cb, void *user)
     status = pjsua_transport_create(PJSIP_TRANSPORT_TCP, &tp_cfg, NULL);
     if (status != PJ_SUCCESS)
         goto on_error;
-    /* TLS is optional: a PJSIP build without an SSL backend has none. The
-     * server certificate is not verified yet (pjsip's default). */
+    /* TLS is optional: a PJSIP build without an SSL backend has none. With
+     * verification on, the certificate must chain to a root the system
+     * trusts and name the server we connected to. */
     pjsua_transport_config_default(&tp_cfg);
+    tp_cfg.tls_setting.verify_server = verify_tls ? PJ_TRUE : PJ_FALSE;
     g_has_tls = pjsua_transport_create(PJSIP_TRANSPORT_TLS, &tp_cfg, NULL) == PJ_SUCCESS;
 
     /* Local account: receives direct IP calls and places calls before
@@ -424,6 +427,7 @@ void ts_shutdown(void)
     g_cb = NULL;
     record_stop();
     g_conference = PJ_FALSE;
+    g_use_stun = PJ_FALSE;
     tone_destroy(&g_ringback);
     tone_destroy(&g_ring);
     pj_pool_release(g_pool);
@@ -453,7 +457,7 @@ int ts_has_tls(void)
 }
 
 int ts_register(const char *id, const char *reg_uri, const char *username,
-                const char *password, int srtp)
+                const char *password, int srtp, int ice)
 {
     pjsua_acc_config acc;
 
@@ -481,6 +485,11 @@ int ts_register(const char *id, const char *reg_uri, const char *username,
                                               : PJMEDIA_SRTP_DISABLED;
     /* Allow SRTP on any transport; plenty of PBXs run SDES over UDP. */
     acc.srtp_secure_signaling = 0;
+    /* ICE finds a media path through NAT; the defaults come from pjsua. */
+    acc.sip_stun_use = acc.media_stun_use =
+        g_use_stun ? PJSUA_STUN_USE_DEFAULT : PJSUA_STUN_USE_DISABLED;
+    acc.ice_cfg_use = PJSUA_ICE_CONFIG_USE_CUSTOM;
+    acc.ice_cfg.enable_ice = ice ? PJ_TRUE : PJ_FALSE;
 
     return pjsua_acc_add(&acc, PJ_TRUE, &g_acc);
 }
@@ -668,6 +677,65 @@ void ts_set_auto_answer(int enabled)
 void ts_set_single_call(int enabled)
 {
     g_single_call = enabled;
+}
+
+int ts_set_stun(const char *server)
+{
+    pj_str_t srv = pj_str((char *)server);
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    /* pjsua cannot forget a server once set, so "off" is recorded here and
+     * applied per account in ts_register(). */
+    g_use_stun = srv.slen > 0;
+    if (!g_use_stun)
+        return PJ_SUCCESS;
+    /* Resolved in the background; a server that cannot be reached is
+     * ignored rather than blocking calls. */
+    return pjsua_update_stun_servers(1, &srv, PJ_FALSE);
+}
+
+int ts_codec_count(void)
+{
+    pjsua_codec_info codecs[32];
+    unsigned count = PJ_ARRAY_SIZE(codecs);
+
+    if (!g_running)
+        return 0;
+    ensure_thread();
+    if (pjsua_enum_codecs(codecs, &count) != PJ_SUCCESS)
+        return 0;
+    return (int)count;
+}
+
+int ts_codec_info(int index, char *id, int len, int *priority)
+{
+    pjsua_codec_info codecs[32];
+    unsigned count = PJ_ARRAY_SIZE(codecs);
+    pj_status_t status;
+
+    if (!g_running || len <= 0)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    status = pjsua_enum_codecs(codecs, &count);
+    if (status != PJ_SUCCESS)
+        return status;
+    if (index < 0 || (unsigned)index >= count)
+        return PJ_ENOTFOUND;
+    copy_pj_str(id, len, &codecs[index].codec_id);
+    *priority = codecs[index].priority;
+    return PJ_SUCCESS;
+}
+
+int ts_codec_set_priority(const char *id, int priority)
+{
+    pj_str_t codec = pj_str((char *)id);
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    return pjsua_codec_set_priority(&codec, (pj_uint8_t)priority);
 }
 
 int ts_audio_device_count(void)
