@@ -17,13 +17,19 @@ A lightweight, open-source SIP softphone for the desktop, by Talkloop.
 > and comes to the front when a call arrives. Not there yet: an installer,
 > video, and the rest of the checklist below.
 
-## Installer
+## Installer and updates
 
-`scriptselease.ps1` builds a per-user Windows installer (no administrator
-rights needed) into `src-tauri	argeteleaseundle
-sis` and prints its
-SHA-256. Build PJSIP first with `scriptsuild-pjsip.ps1`. Pass `-Version
-1.2.3` to set the version everywhere before building.
+`scriptselease.ps1 -Version 1.2.3 -Notes "What changed"` builds a per-user
+Windows installer (no administrator rights needed) and a `latest.json`
+into `src-tauri	argeteleaseundleelease`, and prints the installer's
+SHA-256. Build PJSIP first with `scriptsuild-pjsip.ps1`.
+
+Publishing both files as a GitHub release tagged `v1.2.3` is what ships an
+update: installed copies check the latest release at startup, verify the
+download against the update key and offer to install it. The private half
+of that key lives outside the repository, in
+`%USERPROFILE%\.tauri	alksip-update.key`. Back it up; updates cannot be
+published to existing installs without it.
 
 The installer is not signed with a purchased certificate, so Windows shows
 an "unknown publisher" prompt the first time it runs; choose "More info",
@@ -74,7 +80,7 @@ and set `TALKSIP_TEST_TLS_PORT=5061`. Without it, the build prints a warning and
 3. ~~Persistent call log and contacts~~ (done; stored as JSON files)
 4. ~~Hold, transfer, conference, recording, DND, auto-answer~~ (done)
 5. ~~TLS verification, SRTP, STUN/ICE, codec selection~~ (done; interop testing against real PBXs still open)
-6. ~~Windows installer~~ (done, unsigned); auto-update
+6. ~~Windows installer (unsigned) and auto-update~~ (done)
 7. Audio quality and parity: ~~Opus, WASAPI devices, call waiting, custom
    ringtone, voicemail indicator, presence, import/export, separate ring
    device, shortcut buttons~~ (done)

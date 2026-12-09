@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Talk SIP",
   "mainBinaryName": "talksip",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "us.talkloop.talksip",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -47,6 +47,18 @@
       "nsis": {
         "installMode": "currentUser",
         "displayLanguageSelector": false
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc3OUNENjc1OTRFMURFMkQKUldRdDN1R1VkZGFjZHpmZUVLVlI0enlXRUp4TCtFTk5sRGx3MWpNVmNjK2paRTNkejdKN2ZJU2EK",
+      "endpoints": [
+        "https://github.com/digicreed/talksip/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

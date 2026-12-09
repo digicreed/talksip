@@ -125,6 +125,9 @@
   let error = $state("");
   let showAccounts = $state(false);
   let showShortcuts = $state(false);
+  let version = $state("");
+  let update = $state<sip.UpdateInfo | null>(null);
+  let updating = $state(false);
   /** The account being edited, null for a new one, undefined when closed. */
   let editingAccount = $state<AccountConfig | null | undefined>(undefined);
 
@@ -274,6 +277,29 @@
     if (link) prefill(link);
     accounts = (await sip.accountsGet()).map((a) => ({ ...a, password: "" }));
     await registerAll();
+    version = await sip.appVersion();
+    // A quiet check at startup; being offline is not worth an error.
+    if (!import.meta.env.DEV) update = await sip.updateCheck().catch(() => null);
+  }
+
+  function checkForUpdates() {
+    run(async () => {
+      update = await sip.updateCheck();
+      if (!update) notice = "Talk SIP is up to date";
+    });
+  }
+
+  function installUpdate() {
+    if (calls.length || updating) return;
+    updating = true;
+    run(async () => {
+      try {
+        // On success the app closes and the new version starts.
+        await sip.updateInstall();
+      } finally {
+        updating = false;
+      }
+    });
   }
 
   /** Registers every saved account; one failing does not stop the others. */
@@ -593,6 +619,9 @@
         <button role="menuitemcheckbox" aria-checked={!!settings?.alwaysOnTop} disabled={!settings} onclick={() => menu(toggleAlwaysOnTop)}>
           Always on top <kbd>{settings?.alwaysOnTop ? "On" : "Off"}</kbd>
         </button>
+        <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(checkForUpdates)}>
+          Check for updates <kbd>{version}</kbd>
+        </button>
         <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(exportData)}>Export…</button>
         <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(importData)}>Import…</button>
         <hr />
@@ -603,6 +632,15 @@
     {/if}
   </header>
 
+  {#if update && !calls.length}
+    <div class="update">
+      <span>{updating ? `Installing ${update.version}…` : `Version ${update.version} is available`}</span>
+      {#if !updating}
+        <button onclick={installUpdate}>Update</button>
+        <button class="later" title="Not now" onclick={() => (update = null)}>Later</button>
+      {/if}
+    </div>
+  {/if}
   {#if ringing}
     <IncomingCall
       name={nameFor(ringing.remote)}
@@ -1213,6 +1251,33 @@
     transform: scale(0.98);
   }
 
+  .update {
+    display: flex;
+    flex: none;
+    gap: 8px;
+    align-items: center;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+  }
+  .update span {
+    flex: 1;
+  }
+  .update button {
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #fff;
+    background: var(--accent);
+    border: none;
+    border-radius: 999px;
+  }
+  .update .later {
+    color: var(--accent-deep);
+    background: none;
+  }
   .shortcuts {
     display: flex;
     flex: none;

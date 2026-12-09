@@ -96,6 +96,16 @@ export interface ImportSummary {
   settings: boolean;
 }
 
+export interface UpdateInfo {
+  version: string;
+  notes: string | null;
+}
+export const appVersion = () => invoke<string>("app_version");
+/** The newer version on offer, or null when up to date. */
+export const updateCheck = () => invoke<UpdateInfo | null>("update_check");
+/** Downloads and installs the update, then restarts the app. */
+export const updateInstall = () => invoke<void>("update_install");
+
 /** What to dial from a phone link the app was started with, once. */
 export const pendingDialTake = () => invoke<string | null>("pending_dial_take");
 /** A phone link was opened while the app was running. */

@@ -4,6 +4,7 @@ mod links;
 mod sip;
 mod state;
 mod storage;
+mod update;
 
 use std::sync::{Arc, Mutex};
 
@@ -126,6 +127,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec![MINIMIZED_ARG]),
@@ -227,6 +229,9 @@ pub fn run() {
             commands::export_data,
             commands::import_data,
             commands::exit_app,
+            update::app_version,
+            update::update_check,
+            update::update_install,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Talk SIP")
