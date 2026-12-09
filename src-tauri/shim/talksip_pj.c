@@ -26,6 +26,8 @@ typedef struct ts_tone {
     pj_bool_t playing;
 } ts_tone;
 
+static pj_bool_t g_conference;
+static pjsua_recorder_id g_rec = PJSUA_INVALID_ID;
 static pj_pool_t *g_pool;
 static ts_tone g_ringback = {NULL, PJSUA_INVALID_ID, PJ_FALSE}; /* outgoing */
 static ts_tone g_ring = {NULL, PJSUA_INVALID_ID, PJ_FALSE};     /* incoming */
@@ -131,6 +133,53 @@ static void emit_call(pjsua_call_id call_id, int state, const pjsua_call_info *c
     g_cb(&ev, g_user);
 }
 
+/* Connects (or separates) every pair of calls that has audio flowing. */
+static void bridge_calls(pj_bool_t connect)
+{
+    pjsua_call_id ids[PJSUA_MAX_CALLS];
+    unsigned count = PJ_ARRAY_SIZE(ids), i, j;
+    pjsua_call_info a, b;
+
+    if (pjsua_enum_calls(ids, &count) != PJ_SUCCESS)
+        return;
+    for (i = 0; i < count; ++i) {
+        if (pjsua_call_get_info(ids[i], &a) != PJ_SUCCESS ||
+            a.media_status != PJSUA_CALL_MEDIA_ACTIVE)
+            continue;
+        for (j = 0; j < count; ++j) {
+            if (j == i || pjsua_call_get_info(ids[j], &b) != PJ_SUCCESS ||
+                b.media_status != PJSUA_CALL_MEDIA_ACTIVE)
+                continue;
+            if (connect)
+                pjsua_conf_connect(a.conf_slot, b.conf_slot);
+            else
+                pjsua_conf_disconnect(a.conf_slot, b.conf_slot);
+        }
+    }
+}
+
+static pj_bool_t has_other_calls(pjsua_call_id call_id)
+{
+    pjsua_call_id ids[PJSUA_MAX_CALLS];
+    unsigned count = PJ_ARRAY_SIZE(ids), i;
+
+    if (pjsua_enum_calls(ids, &count) != PJ_SUCCESS)
+        return PJ_FALSE;
+    for (i = 0; i < count; ++i) {
+        if (ids[i] != call_id && pjsua_call_is_active(ids[i]))
+            return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
+static void record_stop(void)
+{
+    if (g_rec != PJSUA_INVALID_ID) {
+        pjsua_recorder_destroy(g_rec);
+        g_rec = PJSUA_INVALID_ID;
+    }
+}
+
 static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
                              pjsip_rx_data *rdata)
 {
@@ -184,6 +233,10 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
     case PJSIP_INV_STATE_DISCONNECTED:
         tone_stop(&g_ringback);
         tone_stop(&g_ring);
+        if (!has_other_calls(call_id)) {
+            g_conference = PJ_FALSE;
+            record_stop();
+        }
         emit_call(call_id, TS_CALL_ENDED, &ci);
         break;
     default:
@@ -204,11 +257,41 @@ static void on_call_media_state(pjsua_call_id call_id)
         /* Bridge the call with the sound device (conference port 0). */
         pjsua_conf_connect(ci.conf_slot, 0);
         pjsua_conf_connect(0, ci.conf_slot);
+        if (g_conference)
+            bridge_calls(PJ_TRUE);
+        if (g_rec != PJSUA_INVALID_ID)
+            pjsua_conf_connect(ci.conf_slot, pjsua_recorder_get_conf_port(g_rec));
         if (ci.state == PJSIP_INV_STATE_CONFIRMED)
             emit_call(call_id, TS_CALL_ACTIVE, &ci);
     } else if (ci.media_status == PJSUA_CALL_MEDIA_LOCAL_HOLD) {
         emit_call(call_id, TS_CALL_HELD, &ci);
     }
+}
+
+static void on_call_transfer_status(pjsua_call_id call_id, int st_code,
+                                    const pj_str_t *st_text, pj_bool_t final,
+                                    pj_bool_t *p_cont)
+{
+    ts_event ev;
+    pj_bool_t ok = st_code / 100 == 2;
+
+    /* 1xx only says the other side is still trying. */
+    if (!ok && !final && st_code < 300)
+        return;
+
+    *p_cont = PJ_FALSE;
+    if (g_cb) {
+        pj_bzero(&ev, sizeof(ev));
+        ev.kind = TS_EVENT_TRANSFER;
+        ev.state = ok;
+        ev.call_id = call_id;
+        ev.code = st_code;
+        copy_pj_str(ev.reason, sizeof(ev.reason), st_text);
+        g_cb(&ev, g_user);
+    }
+    /* The far end is now talking to the transfer target; our leg is done. */
+    if (ok)
+        pjsua_call_hangup(call_id, 0, NULL, NULL);
 }
 
 static void on_reg_state2(pjsua_acc_id acc_id, pjsua_reg_info *info)
@@ -264,6 +347,7 @@ int ts_init(int null_audio, ts_event_cb cb, void *user)
     cfg.cb.on_call_state = &on_call_state;
     cfg.cb.on_call_media_state = &on_call_media_state;
     cfg.cb.on_reg_state2 = &on_reg_state2;
+    cfg.cb.on_call_transfer_status = &on_call_transfer_status;
 
     pjsua_logging_config_default(&log_cfg);
     log_cfg.level = 3;
@@ -338,6 +422,8 @@ void ts_shutdown(void)
         return;
     ensure_thread();
     g_cb = NULL;
+    record_stop();
+    g_conference = PJ_FALSE;
     tone_destroy(&g_ringback);
     tone_destroy(&g_ring);
     pj_pool_release(g_pool);
@@ -427,6 +513,23 @@ int ts_make_call(const char *uri, int *call_id)
     if (status != PJ_SUCCESS)
         return PJSIP_EINVALIDURI;
 
+    /* A second call: park whoever we are talking to. */
+    {
+        pjsua_call_id ids[PJSUA_MAX_CALLS];
+        unsigned count = PJ_ARRAY_SIZE(ids), i;
+        pjsua_call_info ci;
+
+        if (pjsua_enum_calls(ids, &count) == PJ_SUCCESS) {
+            for (i = 0; i < count; ++i) {
+                if (pjsua_call_get_info(ids[i], &ci) == PJ_SUCCESS &&
+                    ci.state == PJSIP_INV_STATE_CONFIRMED &&
+                    ci.media_status == PJSUA_CALL_MEDIA_ACTIVE)
+                    pjsua_call_set_hold(ids[i], NULL);
+            }
+        }
+        g_conference = PJ_FALSE;
+    }
+
     status = pjsua_call_make_call(g_acc != PJSUA_INVALID_ID ? g_acc : g_local_acc,
                                   &dst, NULL, NULL, NULL, &id);
     if (status == PJ_SUCCESS && call_id)
@@ -467,6 +570,89 @@ int ts_dtmf(int call_id, const char *digits)
         return PJ_EINVALIDOP;
     ensure_thread();
     return pjsua_call_dial_dtmf(call_id, &d);
+}
+
+int ts_transfer(int call_id, const char *uri)
+{
+    pj_str_t dst = pj_str((char *)uri);
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    if (pjsua_verify_sip_url(uri) != PJ_SUCCESS)
+        return PJSIP_EINVALIDURI;
+    return pjsua_call_xfer(call_id, &dst, NULL);
+}
+
+int ts_transfer_to_call(int call_id, int dest_call_id)
+{
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    return pjsua_call_xfer_replaces(call_id, dest_call_id, 0, NULL);
+}
+
+int ts_set_conference(int enabled)
+{
+    pjsua_call_id ids[PJSUA_MAX_CALLS];
+    unsigned count = PJ_ARRAY_SIZE(ids), i;
+    pjsua_call_info ci;
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+
+    g_conference = enabled != 0;
+    if (g_conference && pjsua_enum_calls(ids, &count) == PJ_SUCCESS) {
+        /* Resumed calls are bridged when their audio comes back. */
+        for (i = 0; i < count; ++i) {
+            if (pjsua_call_get_info(ids[i], &ci) == PJ_SUCCESS &&
+                ci.media_status == PJSUA_CALL_MEDIA_LOCAL_HOLD)
+                pjsua_call_reinvite(ids[i], PJSUA_CALL_UNHOLD, NULL);
+        }
+    }
+    bridge_calls(g_conference);
+    return PJ_SUCCESS;
+}
+
+int ts_record_start(const char *path)
+{
+    pj_str_t file = pj_str((char *)path);
+    pjsua_call_id ids[PJSUA_MAX_CALLS];
+    unsigned count = PJ_ARRAY_SIZE(ids), i;
+    pjsua_call_info ci;
+    pjsua_conf_port_id port;
+    pj_status_t status;
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    if (g_rec != PJSUA_INVALID_ID)
+        return PJ_EEXISTS;
+
+    status = pjsua_recorder_create(&file, 0, NULL, 0, 0, &g_rec);
+    if (status != PJ_SUCCESS) {
+        g_rec = PJSUA_INVALID_ID;
+        return status;
+    }
+    port = pjsua_recorder_get_conf_port(g_rec);
+    pjsua_conf_connect(0, port);
+    if (pjsua_enum_calls(ids, &count) == PJ_SUCCESS) {
+        for (i = 0; i < count; ++i) {
+            if (pjsua_call_get_info(ids[i], &ci) == PJ_SUCCESS &&
+                ci.media_status == PJSUA_CALL_MEDIA_ACTIVE)
+                pjsua_conf_connect(ci.conf_slot, port);
+        }
+    }
+    return PJ_SUCCESS;
+}
+
+void ts_record_stop(void)
+{
+    if (!g_running)
+        return;
+    ensure_thread();
+    record_stop();
 }
 
 void ts_set_dnd(int enabled)

@@ -18,7 +18,8 @@ export interface AccountConfig {
 
 export type SipEvent =
   | { type: "registration"; state: RegState; account: string; reason: string | null }
-  | { type: "call"; id: number; state: CallState; remote: string };
+  | { type: "call"; id: number; state: CallState; remote: string }
+  | { type: "transfer"; id: number; ok: boolean; reason: string | null };
 
 /** False when the UI is opened in a plain browser instead of the Tauri window. */
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -84,3 +85,13 @@ export const onCallLogged = (handler: (record: CallRecord) => void): Promise<Unl
   listen<CallRecord>("call-logged", (e) => handler(e.payload));
 export const contactsGet = () => invoke<Contact[]>("contacts_get");
 export const contactsSet = (contacts: Contact[]) => invoke<void>("contacts_set", { contacts });
+
+/** Blind transfer of a call to a number or SIP address. */
+export const transfer = (id: number, target: string) => invoke<void>("sip_transfer", { id, target });
+/** Attended transfer: connects the far ends of two calls to each other. */
+export const transferToCall = (id: number, to: number) => invoke<void>("sip_transfer_to_call", { id, to });
+export const setConference = (enabled: boolean) => invoke<void>("sip_set_conference", { enabled });
+/** Starts recording; resolves to the path of the WAV file. */
+export const recordingStart = (name: string) => invoke<string>("recording_start", { name });
+export const recordingStop = () => invoke<void>("recording_stop");
+export const recordingsOpen = () => invoke<void>("recordings_open");

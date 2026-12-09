@@ -201,7 +201,7 @@ mod tests {
         loop {
             match rx.recv_timeout(Duration::from_secs(5)).expect("event") {
                 SipEvent::Call { state, .. } => return state,
-                SipEvent::Registration { .. } => continue,
+                SipEvent::Registration { .. } | SipEvent::Transfer { .. } => continue,
             }
         }
     }

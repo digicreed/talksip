@@ -23,6 +23,7 @@ struct TsEvent {
 }
 
 const TS_EVENT_REGISTRATION: c_int = 0;
+const TS_EVENT_TRANSFER: c_int = 2;
 
 type EventCallback = extern "C" fn(*const TsEvent, *mut c_void);
 
@@ -45,6 +46,11 @@ unsafe extern "C" {
     fn ts_hangup(call_id: c_int) -> c_int;
     fn ts_set_hold(call_id: c_int, hold: c_int) -> c_int;
     fn ts_dtmf(call_id: c_int, digits: *const c_char) -> c_int;
+    fn ts_transfer(call_id: c_int, uri: *const c_char) -> c_int;
+    fn ts_transfer_to_call(call_id: c_int, dest_call_id: c_int) -> c_int;
+    fn ts_set_conference(enabled: c_int) -> c_int;
+    fn ts_record_start(path: *const c_char) -> c_int;
+    fn ts_record_stop();
     fn ts_set_dnd(enabled: c_int);
     fn ts_set_auto_answer(enabled: c_int);
     #[cfg(test)]
@@ -125,6 +131,15 @@ extern "C" fn on_event(event: *const TsEvent, user: *mut c_void) {
         sink(SipEvent::Registration {
             state,
             account,
+            reason: reason.map(|r| format!("{r} ({})", event.code)),
+        });
+        return;
+    }
+
+    if event.kind == TS_EVENT_TRANSFER {
+        sink(SipEvent::Transfer {
+            id: event.call_id as CallId,
+            ok: event.state == 1,
             reason: reason.map(|r| format!("{r} ({})", event.code)),
         });
         return;
@@ -319,6 +334,34 @@ impl SipEngine for PjsipEngine {
         let digits = c_string(digits)?;
         // SAFETY: `digits` is a valid C string; pjsua validates the call id.
         check(unsafe { ts_dtmf(id as c_int, digits.as_ptr()) })
+    }
+
+    fn transfer(&mut self, id: CallId, target: &str) -> SipResult<()> {
+        let uri = c_string(&self.call_uri(target)?)?;
+        // SAFETY: `uri` is a valid C string; pjsua validates the call id.
+        check(unsafe { ts_transfer(id as c_int, uri.as_ptr()) })
+    }
+
+    fn transfer_to_call(&mut self, id: CallId, to: CallId) -> SipResult<()> {
+        // SAFETY: pjsua validates both call ids.
+        check(unsafe { ts_transfer_to_call(id as c_int, to as c_int) })
+    }
+
+    fn set_conference(&mut self, enabled: bool) -> SipResult<()> {
+        // SAFETY: plain integer.
+        check(unsafe { ts_set_conference(c_int::from(enabled)) })
+    }
+
+    fn start_recording(&mut self, path: &std::path::Path) -> SipResult<()> {
+        let path = c_string(path.to_str().ok_or("Invalid recording path")?)?;
+        // SAFETY: `path` is a valid C string; the shim copies it.
+        check(unsafe { ts_record_start(path.as_ptr()) })
+            .map_err(|e| format!("Could not start recording: {e}"))
+    }
+
+    fn stop_recording(&mut self) {
+        // SAFETY: no arguments; a no-op when nothing is being recorded.
+        unsafe { ts_record_stop() }
     }
 
     fn set_dnd(&mut self, enabled: bool) {
@@ -550,8 +593,53 @@ mod tests {
         engine.set_hold(outgoing, false).expect("resume");
         wait(Some(outgoing), CallState::Active);
 
+        // Record while both legs are bridged as a conference.
+        let wav = std::env::temp_dir().join(format!("talksip-test-{port}.wav"));
+        engine.start_recording(&wav).expect("recording starts");
+        assert!(
+            engine.start_recording(&wav).is_err(),
+            "one recording at a time"
+        );
+        engine.set_conference(true).expect("conference on");
+        thread::sleep(Duration::from_millis(400));
+        engine.set_conference(false).expect("conference off");
+        engine.stop_recording();
+        let recorded = std::fs::metadata(&wav).expect("recording exists").len();
+        assert!(
+            recorded > 44,
+            "recording has audio frames, got {recorded} bytes"
+        );
+        let _ = std::fs::remove_file(&wav);
+
         engine.hangup(outgoing).expect("hangup");
         wait(Some(incoming), CallState::Ended);
+
+        // Blind transfer: the far end (our own incoming leg) is told to call
+        // us again; once that new call is answered, the original call ends.
+        engine.set_auto_answer(true);
+        let original = engine
+            .make_call(&format!("sip:127.0.0.1:{port}"))
+            .expect("call starts");
+        wait(Some(original), CallState::Active);
+        engine
+            .transfer(original, &format!("sip:127.0.0.1:{port}"))
+            .expect("transfer starts");
+        let transferred = wait(None, CallState::Incoming);
+        loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for the transfer result");
+            if let SipEvent::Transfer { id, ok, reason } = event {
+                assert_eq!(id, original);
+                assert!(ok, "transfer failed: {reason:?}");
+                break;
+            }
+        }
+        wait(Some(original), CallState::Ended);
+        engine.hangup(transferred).expect("hangup");
+        wait(Some(transferred), CallState::Ended);
+        engine.set_auto_answer(false);
+        thread::sleep(Duration::from_millis(300));
 
         // With DND on, the incoming leg is rejected and the caller sees it end.
         engine.set_dnd(true);

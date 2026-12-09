@@ -19,6 +19,7 @@
     Play,
     Plus,
     RotateCcw,
+    X,
     Users,
   } from "@lucide/svelte";
   import * as sip from "$lib/sip";
@@ -75,8 +76,16 @@
   let showSettings = $state(false);
   let showMenu = $state(false);
   let muted = $state(false);
-  let call = $state<{ id: number; state: CallState; remote: string } | null>(null);
-  let activeSince = $state<number | null>(null);
+  type Call = { id: number; state: CallState; remote: string; since: number | null };
+  // At most two calls: the one in front, and one parked or merged with it.
+  let calls = $state<Call[]>([]);
+  /** The call the buttons act on: the one not on hold, if there is one. */
+  const call = $derived(calls.find((c) => c.state !== "held") ?? calls.at(-1) ?? null);
+  const other = $derived(calls.find((c) => c !== call) ?? null);
+  /** Typing a number during a call: for a second call, or a transfer target. */
+  let entry = $state<"add" | "transfer" | null>(null);
+  let conference = $state(false);
+  let recording = $state(false);
   let now = $state(Date.now());
   // Finished calls, newest first. Recorded and saved by the core.
   let logs = $state<CallRecord[]>([]);
@@ -93,8 +102,8 @@
     !sip.inTauri ? "Preview" : reg === "registered" ? accountLabel || account.split("@")[0] : REG_LABEL[reg],
   );
   const elapsed = $derived.by(() => {
-    if (activeSince === null) return "";
-    const s = Math.max(0, Math.floor((now - activeSince) / 1000));
+    if (!call?.since) return "";
+    const s = Math.max(0, Math.floor((now - call.since) / 1000));
     return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
   });
 
@@ -126,7 +135,7 @@
   }
 
   $effect(() => {
-    if (activeSince === null) return;
+    if (!calls.length) return;
     const timer = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(timer);
   });
@@ -138,18 +147,26 @@
       if (e.reason) error = e.reason;
       return;
     }
+    if (e.type === "transfer") {
+      if (!e.ok) error = `Transfer failed${e.reason ? `: ${e.reason}` : ""}`;
+      return;
+    }
+    const known = calls.find((c) => c.id === e.id);
     if (e.state === "ended") {
-      if (call?.id === e.id) {
-        call = null;
-        activeSince = null;
+      calls = calls.filter((c) => c.id !== e.id);
+      if (calls.length < 2) conference = false;
+      if (!calls.length) {
+        // The core stops recording by itself when the last call ends.
+        recording = false;
+        entry = null;
+        number = "";
         if (muted) toggleMute();
       }
       return;
     }
-    if (e.state === "active" && activeSince === null) {
-      activeSince = now = Date.now();
-    }
-    call = { id: e.id, state: e.state, remote: e.remote };
+    const since = known?.since ?? (e.state === "active" ? (now = Date.now()) : null);
+    if (known) Object.assign(known, { state: e.state, remote: e.remote, since });
+    else calls.push({ id: e.id, state: e.state, remote: e.remote, since });
     tab = "keypad";
   }
 
@@ -211,26 +228,89 @@
       }
       return;
     }
-    if (e.key === "Escape") showMenu = false;
+    if (e.key === "Escape") {
+      showMenu = false;
+      cancelEntry();
+    }
     if (showAccount || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
     const typing = e.target instanceof HTMLInputElement;
     if (e.key === "Enter") {
       // Also stops Enter from re-clicking whichever keypad button has focus.
       e.preventDefault();
-      if (!call) dial();
+      if (!call || entry) submitEntry();
       else if (call.state === "incoming") run(() => sip.answer(call!.id));
     } else if (typing) {
       return;
     } else if (dialable(e.key) === e.key && e.key.length === 1) {
       press(e.key);
-    } else if (e.key === "Backspace" && !call) {
+    } else if (e.key === "Backspace" && (!call || entry)) {
       number = number.slice(0, -1);
     }
   }
 
   function press(key: string) {
-    if (call) run(() => sip.sendDtmf(call!.id, key));
+    if (call && !entry) run(() => sip.sendDtmf(call!.id, key));
     else number += key;
+  }
+
+  /** Call, add a second call, or transfer, depending on what is being typed. */
+  function submitEntry() {
+    const target = number.trim();
+    if (entry === "transfer" && call && target) {
+      const id = call.id;
+      cancelEntry();
+      run(() => sip.transfer(id, target));
+    } else {
+      dial();
+    }
+  }
+
+  function cancelEntry() {
+    if (!entry) return;
+    entry = null;
+    number = "";
+  }
+
+  /** With two calls, connects them to each other; with one, asks for a number. */
+  function startTransfer() {
+    if (!call) return;
+    if (other) run(() => sip.transferToCall(other!.id, call!.id));
+    else entry = "transfer";
+  }
+
+  function merge() {
+    conference = true;
+    run(() => sip.setConference(true));
+  }
+
+  function swap() {
+    if (!call || !other || conference) return;
+    const [front, parked] = [call.id, other.id];
+    run(async () => {
+      await sip.setHold(front, true);
+      await sip.setHold(parked, false);
+    });
+  }
+
+  function endCall() {
+    // A conference ends for everyone at once.
+    const ids = conference ? calls.map((c) => c.id) : [call!.id];
+    run(() => Promise.all(ids.map((id) => sip.hangup(id))));
+  }
+
+  function toggleRecording() {
+    if (recording) {
+      recording = false;
+      run(() => sip.recordingStop());
+      return;
+    }
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+    run(async () => {
+      await sip.recordingStart(`${stamp} ${calls.map((c) => c.remote).join(" + ")}`);
+      recording = true;
+    });
   }
 
   function dial(target = number.trim()) {
@@ -239,6 +319,7 @@
       await sip.makeCall(target);
       lastDialed = target;
       number = "";
+      entry = null;
     });
   }
 
@@ -324,6 +405,9 @@
         <button role="menuitem" disabled={!settings} onclick={() => menu(() => (showSettings = true))}>
           Settings <kbd>Ctrl+P</kbd>
         </button>
+        <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(() => run(() => sip.recordingsOpen()))}>
+          Recordings
+        </button>
         <button role="menuitemcheckbox" aria-checked={!!settings?.alwaysOnTop} disabled={!settings} onclick={() => menu(toggleAlwaysOnTop)}>
           Always on top <kbd>{settings?.alwaysOnTop ? "On" : "Off"}</kbd>
         </button>
@@ -338,21 +422,31 @@
   {#if tab === "keypad"}
     <section class="keypad">
       <div class="display">
-        {#if call}
-          <div class="remote">{nameFor(call.remote)}</div>
-          <div class="state {call.state}">
-            {CALL_LABEL[call.state]}{#if elapsed}<span class="timer">{elapsed}</span>{/if}
+        {#if call && !entry}
+          <div class="remote" class:small={!!other}>
+            {nameFor(call.remote)}{#if conference && other}{" + "}{nameFor(other.remote)}{/if}
           </div>
+          <div class="state {call.state}">
+            {conference ? "Conference" : CALL_LABEL[call.state]}{#if elapsed}<span class="timer">{elapsed}</span>{/if}
+            {#if recording}<span class="rec">REC</span>{/if}
+          </div>
+          {#if other && !conference}
+            <button class="parked" title="Switch to this call" onclick={swap}>
+              {nameFor(other.remote)} · {CALL_LABEL[other.state]} · Swap
+            </button>
+          {/if}
         {:else}
           <input
             value={number}
             oninput={onNumberInput}
             inputmode="tel"
-            placeholder="Enter number"
+            placeholder={entry === "transfer" ? "Transfer to" : entry === "add" ? "Number to add" : "Enter number"}
             aria-label="Number to dial"
             spellcheck="false"
           />
-          <div class="state" class:error={!!error}>{error || (dnd ? "Do Not Disturb is on" : " ")}</div>
+          <div class="state" class:error={!!error}>
+            {error || (entry && call ? `${nameFor(call.remote)} stays on the line` : dnd ? "Do Not Disturb is on" : " ")}
+          </div>
         {/if}
       </div>
 
@@ -366,7 +460,15 @@
       </div>
 
       <div class="actions">
-        {#if call}
+        {#if call && entry}
+          <button class="round" title="Cancel" onclick={cancelEntry}><X size={18} /></button>
+          <button class="main" disabled={!number.trim()} onclick={submitEntry}>
+            <Phone size={18} /> {entry === "transfer" ? "Transfer" : "Call"}
+          </button>
+          <button class="round" title="Delete" disabled={!number} onclick={() => (number = number.slice(0, -1))}>
+            <Delete size={18} />
+          </button>
+        {:else if call}
           {#if call.state === "incoming"}
             <button class="round danger" title="Decline" onclick={() => run(() => sip.hangup(call!.id))}>
               <PhoneOff size={18} />
@@ -380,12 +482,12 @@
               class="round"
               class:on={call.state === "held"}
               title={call.state === "held" ? "Resume" : "Hold"}
-              disabled={call.state !== "active" && call.state !== "held"}
+              disabled={conference || (call.state !== "active" && call.state !== "held")}
               onclick={() => run(() => sip.setHold(call!.id, call!.state === "active"))}
             >
               {#if call.state === "held"}<Play size={18} />{:else}<Pause size={18} />{/if}
             </button>
-            <button class="main danger" onclick={() => run(() => sip.hangup(call!.id))}>
+            <button class="main danger" onclick={endCall}>
               <PhoneOff size={18} /> End
             </button>
             <button
@@ -412,10 +514,33 @@
       </div>
 
       <div class="chips">
-        <button class:on={dnd} title="Do Not Disturb" onclick={toggleDnd}>DND</button>
-        <button class:on={autoAnswer} title="Auto Answer" onclick={toggleAutoAnswer}>Auto</button>
-        <button disabled title="Conference: not implemented yet">Conf</button>
-        <button disabled title="Recording: not implemented yet">Rec</button>
+        {#if call && call.state !== "incoming"}
+          {@const connected = call.state === "active" || call.state === "held"}
+          {#if other}
+            <button class:on={conference} disabled={conference} title="Join both calls into a conference" onclick={merge}>
+              Merge
+            </button>
+          {:else}
+            <button class:on={entry === "add"} disabled={!connected} title="Call someone else; this call is put on hold" onclick={() => (entry = entry === "add" ? null : "add")}>
+              Add
+            </button>
+          {/if}
+          <button
+            class:on={entry === "transfer"}
+            disabled={!connected || conference}
+            title={other ? "Connect the two callers to each other" : "Transfer this call"}
+            onclick={startTransfer}
+          >
+            Transfer
+          </button>
+          <button class:on={recording} class:recording disabled={!connected} title={recording ? "Stop recording" : "Record this call"} onclick={toggleRecording}>
+            Rec
+          </button>
+          <button class:on={dnd} title="Do Not Disturb" onclick={toggleDnd}>DND</button>
+        {:else}
+          <button class:on={dnd} title="Do Not Disturb" onclick={toggleDnd}>DND</button>
+          <button class:on={autoAnswer} title="Auto Answer" onclick={toggleAutoAnswer}>Auto</button>
+        {/if}
       </div>
     </section>
   {:else if tab === "recents"}
@@ -689,6 +814,27 @@
   .state.held {
     color: var(--warn);
   }
+  .remote.small {
+    font-size: 19px;
+  }
+  .rec {
+    margin-left: 6px;
+    color: var(--danger);
+  }
+  .parked {
+    align-self: center;
+    max-width: 100%;
+    padding: 1px 8px;
+    overflow: hidden;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--warn);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+  }
   .state.error {
     color: var(--danger);
   }
@@ -795,8 +941,13 @@
 
   .chips {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
     gap: 6px;
+  }
+  .chips button.on.recording {
+    color: #fff;
+    background: var(--danger);
   }
   .chips button {
     height: 26px;

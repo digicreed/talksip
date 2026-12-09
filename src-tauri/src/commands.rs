@@ -1,9 +1,10 @@
 //! Tauri commands: the only surface the UI uses to drive the core.
 
+use std::path::PathBuf;
 use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
 
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::history::CallRecord;
@@ -109,6 +110,78 @@ pub fn set_dnd(state: State<'_, AppState>, enabled: bool) -> SipResult<()> {
 pub fn set_auto_answer(state: State<'_, AppState>, enabled: bool) -> SipResult<()> {
     engine(&state)?.set_auto_answer(enabled);
     Ok(())
+}
+
+/// Blind transfer of call `id` to a number or SIP address.
+#[tauri::command]
+pub fn sip_transfer(state: State<'_, AppState>, id: CallId, target: String) -> SipResult<()> {
+    engine(&state)?.transfer(id, target.trim())
+}
+
+/// Attended transfer: connects the far ends of calls `id` and `to`.
+#[tauri::command]
+pub fn sip_transfer_to_call(state: State<'_, AppState>, id: CallId, to: CallId) -> SipResult<()> {
+    engine(&state)?.transfer_to_call(id, to)
+}
+
+#[tauri::command]
+pub fn sip_set_conference(state: State<'_, AppState>, enabled: bool) -> SipResult<()> {
+    engine(&state)?.set_conference(enabled)
+}
+
+/// Where call recordings are saved: `Documents\Talk SIP Recordings`.
+fn recordings_dir(app: &AppHandle) -> SipResult<PathBuf> {
+    let base = app
+        .path()
+        .document_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| e.to_string())?;
+    let dir = base.join("Talk SIP Recordings");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// Starts recording the current calls. `name` becomes the file name, minus
+/// anything a file name cannot hold. Returns the file's path.
+#[tauri::command]
+pub fn recording_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> SipResult<String> {
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || " -_+@.".contains(*c))
+        .take(80)
+        .collect();
+    let name = name.trim_matches([' ', '.']);
+    let name = if name.is_empty() { "call" } else { name };
+    let path = recordings_dir(&app)?.join(format!("{name}.wav"));
+    engine(&state)?.start_recording(&path)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn recording_stop(state: State<'_, AppState>) -> SipResult<()> {
+    engine(&state)?.stop_recording();
+    Ok(())
+}
+
+/// Opens the recordings folder in the file manager.
+#[tauri::command]
+pub fn recordings_open(app: AppHandle) -> SipResult<()> {
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(recordings_dir(&app)?)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Could not open the recordings folder: {e}"))
 }
 
 /// Silences the microphone without touching the saved volume.

@@ -105,7 +105,19 @@ pub enum SipEvent {
         state: CallState,
         remote: String,
     },
+    /// Result of a transfer started on call `id`.
+    #[cfg_attr(
+        not(has_pjsip),
+        allow(dead_code, reason = "the mock engine cannot transfer")
+    )]
+    Transfer {
+        id: CallId,
+        ok: bool,
+        reason: Option<String>,
+    },
 }
+
+const UNSUPPORTED: &str = "Not available in this build";
 
 pub trait SipEngine: Send {
     fn register(&mut self, account: AccountConfig) -> SipResult<()>;
@@ -121,6 +133,24 @@ pub trait SipEngine: Send {
     fn set_auto_answer(&mut self, enabled: bool);
     /// Hangs up calls and unregisters. Called once when the app exits.
     fn shutdown(&mut self) {}
+    /// Blind transfer: the far end of `id` is told to call `target`.
+    fn transfer(&mut self, _id: CallId, _target: &str) -> SipResult<()> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Attended transfer: connects the far ends of `id` and `to`.
+    fn transfer_to_call(&mut self, _id: CallId, _to: CallId) -> SipResult<()> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Joins all calls into one conversation, resuming held ones.
+    fn set_conference(&mut self, _enabled: bool) -> SipResult<()> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Records both sides of every call to a WAV file. Stops by itself when
+    /// the last call ends.
+    fn start_recording(&mut self, _path: &std::path::Path) -> SipResult<()> {
+        Err(UNSUPPORTED.into())
+    }
+    fn stop_recording(&mut self) {}
     fn audio_devices(&self) -> Vec<AudioDevice> {
         Vec::new()
     }

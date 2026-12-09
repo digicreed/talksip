@@ -12,7 +12,8 @@
 extern "C" {
 #endif
 
-enum { TS_EVENT_REGISTRATION = 0, TS_EVENT_CALL = 1 };
+/* For TS_EVENT_TRANSFER, state is 1 when the transfer succeeded, else 0. */
+enum { TS_EVENT_REGISTRATION = 0, TS_EVENT_CALL = 1, TS_EVENT_TRANSFER = 2 };
 enum { TS_REG_UNREGISTERED = 0, TS_REG_REGISTERED = 1, TS_REG_FAILED = 2 };
 enum {
     TS_CALL_CALLING = 0,
@@ -61,6 +62,17 @@ void ts_set_dnd(int enabled);
 void ts_set_auto_answer(int enabled);
 /* On by default: an incoming call during another call gets 486 Busy Here. */
 void ts_set_single_call(int enabled);
+
+/* Blind transfer: asks the far end of call_id to call uri instead. */
+int ts_transfer(int call_id, const char *uri);
+/* Attended transfer: connects the far ends of the two calls to each other. */
+int ts_transfer_to_call(int call_id, int dest_call_id);
+/* Bridges all calls together (resuming held ones), or separates them. */
+int ts_set_conference(int enabled);
+/* Records the microphone and every call to a WAV file until stopped or
+ * until the last call ends. */
+int ts_record_start(const char *path);
+void ts_record_stop(void);
 
 /* Audio devices. Indexes are only stable until the device list changes. */
 int ts_audio_device_count(void);
