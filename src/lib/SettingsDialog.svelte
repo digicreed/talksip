@@ -128,6 +128,13 @@
       <input type="checkbox" bind:checked={settings.runAtStartup} /> Start with Windows, in the tray
     </label>
 
+    <label class="check">
+      <input type="checkbox" bind:checked={settings.handleLinks} /> Open phone links (tel:, sip:) with Talk SIP
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={settings.presence} /> Show whether contacts are online
+    </label>
+
     <h3>Network</h3>
     <label>
       STUN server

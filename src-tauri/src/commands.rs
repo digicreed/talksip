@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
 
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::history::CallRecord;
+use crate::links;
 use crate::sip::{AccountConfig, AudioDevice, CallId, Codec, SipEngine, SipResult};
 use crate::state::AppState;
 use crate::storage::{
@@ -68,7 +69,12 @@ pub fn sip_register(
         storage::store_password(&aor, &account.password)?;
     }
     storage::save(&app, ACCOUNT_FILE, &account)?;
-    engine(&state)?.register(account)
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    let mut engine = engine(&state)?;
+    engine.register(account)?;
+    // Contacts are watched through the account, so start again with it.
+    sync_buddies(&app, engine.as_mut(), &settings);
+    Ok(())
 }
 
 #[tauri::command]
@@ -219,23 +225,20 @@ pub fn codecs(state: State<'_, AppState>) -> SipResult<Vec<Codec>> {
 pub fn settings_get(app: AppHandle, state: State<'_, AppState>) -> SipResult<Settings> {
     let mut settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     settings.run_at_startup = app.autolaunch().is_enabled().unwrap_or(false);
+    settings.handle_links = links::is_registered();
     Ok(settings)
 }
 
-/// Saves the settings and applies them immediately.
-#[tauri::command]
-pub fn settings_set(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-    settings: Settings,
-) -> SipResult<()> {
-    storage::save(&app, SETTINGS_FILE, &settings)?;
+/// Saves `settings` and applies everything that can change while running.
+fn apply_settings(app: &AppHandle, state: &AppState, settings: Settings) -> SipResult<()> {
+    storage::save(app, SETTINGS_FILE, &settings)?;
     *state.settings.lock().map_err(|e| e.to_string())? = settings.clone();
 
-    window
-        .set_always_on_top(settings.always_on_top)
-        .map_err(|e| e.to_string())?;
+    if let Some(window) = app.get_webview_window("main") {
+        window
+            .set_always_on_top(settings.always_on_top)
+            .map_err(|e| e.to_string())?;
+    }
 
     let autolaunch = app.autolaunch();
     if autolaunch.is_enabled().unwrap_or(false) != settings.run_at_startup {
@@ -246,11 +249,163 @@ pub fn settings_set(
         };
         result.map_err(|e| format!("Could not change the startup setting: {e}"))?;
     }
+    if links::is_registered() != settings.handle_links {
+        links::set_registered(settings.handle_links)?;
+    }
 
     let muted = state.muted.load(Ordering::Relaxed);
-    let mut engine = engine(&state)?;
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "SIP engine is unavailable".to_string())?;
+    sync_buddies(app, engine.as_mut(), &settings);
     apply_network(engine.as_mut(), &settings)?;
     apply_audio(engine.as_mut(), &settings, muted)
+}
+
+/// Watches the saved contacts' online status, if that is switched on.
+pub fn sync_buddies(app: &AppHandle, engine: &mut dyn SipEngine, settings: &Settings) {
+    let targets: Vec<String> = if settings.presence {
+        storage::load::<Vec<Contact>>(app, CONTACTS_FILE)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|contact| contact.number)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    engine.set_buddies(&targets);
+}
+
+/// Saves the settings and applies them immediately.
+#[tauri::command]
+pub fn settings_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> SipResult<()> {
+    apply_settings(&app, &state, settings)
+}
+
+/// The number from a phone link the app was started with, once.
+#[tauri::command]
+pub fn pending_dial_take(state: State<'_, AppState>) -> Option<String> {
+    state.pending_dial.lock().ok()?.take()
+}
+
+/// Settings, contacts and the account (never its password) in one file.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Backup {
+    app: String,
+    version: u32,
+    #[serde(default)]
+    settings: Option<Settings>,
+    #[serde(default)]
+    account: Option<AccountConfig>,
+    #[serde(default)]
+    contacts: Vec<Contact>,
+}
+
+const BACKUP_APP: &str = "Talk SIP";
+
+/// Writes a backup to a file the user chooses. Returns its path, or `None`
+/// when cancelled.
+#[tauri::command(async)]
+pub fn export_data(app: AppHandle, state: State<'_, AppState>) -> SipResult<Option<String>> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .set_title("Export Talk SIP settings")
+        .set_file_name("talk-sip-backup.json")
+        .add_filter("Talk SIP backup", &["json"])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    let backup = Backup {
+        app: BACKUP_APP.into(),
+        version: 1,
+        settings: Some(state.settings.lock().map_err(|e| e.to_string())?.clone()),
+        account: storage::load(&app, ACCOUNT_FILE),
+        contacts: storage::load(&app, CONTACTS_FILE).unwrap_or_default(),
+    };
+    let text = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("Could not write the file: {e}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[derive(serde::Serialize)]
+pub struct ImportSummary {
+    /// Contacts added or updated.
+    contacts: usize,
+    account: bool,
+    settings: bool,
+}
+
+/// Reads a backup the user chooses. Contacts are merged by number; settings
+/// and the account are replaced. The password is not in the file, so an
+/// imported account still needs it typed once. `None` when cancelled.
+#[tauri::command(async)]
+pub fn import_data(app: AppHandle, state: State<'_, AppState>) -> SipResult<Option<ImportSummary>> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .set_title("Import Talk SIP settings")
+        .add_filter("Talk SIP backup", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("Could not read the file: {e}"))?;
+    let backup: Backup = serde_json::from_str(&text)
+        .ok()
+        .filter(|b: &Backup| b.app == BACKUP_APP)
+        .ok_or("That file is not a Talk SIP backup")?;
+
+    let mut contacts: Vec<Contact> = storage::load(&app, CONTACTS_FILE).unwrap_or_default();
+    let mut changed = 0;
+    for incoming in backup.contacts {
+        match contacts.iter_mut().find(|c| c.number == incoming.number) {
+            Some(existing) if *existing == incoming => {}
+            Some(existing) => {
+                *existing = incoming;
+                changed += 1;
+            }
+            None => {
+                contacts.push(incoming);
+                changed += 1;
+            }
+        }
+    }
+    storage::save(&app, CONTACTS_FILE, &contacts)?;
+
+    let account = backup.account.is_some();
+    if let Some(account) = backup.account {
+        if let Some(previous) = storage::load::<AccountConfig>(&app, ACCOUNT_FILE)
+            && previous.aor() != account.aor()
+        {
+            storage::delete_password(&previous.aor())?;
+        }
+        storage::save(&app, ACCOUNT_FILE, &account)?;
+    }
+
+    let settings = backup.settings.is_some();
+    if let Some(mut imported) = backup.settings {
+        // These describe this computer, not the one the backup came from.
+        let current = state.settings.lock().map_err(|e| e.to_string())?.clone();
+        imported.run_at_startup = current.run_at_startup;
+        imported.handle_links = links::is_registered();
+        apply_settings(&app, &state, imported)?;
+    }
+    Ok(Some(ImportSummary {
+        contacts: changed,
+        account,
+        settings,
+    }))
 }
 
 /// Finished calls, newest first.
@@ -271,8 +426,15 @@ pub fn contacts_get(app: AppHandle) -> Vec<Contact> {
 
 /// Replaces the whole contact list.
 #[tauri::command]
-pub fn contacts_set(app: AppHandle, contacts: Vec<Contact>) -> SipResult<()> {
-    storage::save(&app, CONTACTS_FILE, &contacts)
+pub fn contacts_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    contacts: Vec<Contact>,
+) -> SipResult<()> {
+    storage::save(&app, CONTACTS_FILE, &contacts)?;
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    sync_buddies(&app, engine(&state)?.as_mut(), &settings);
+    Ok(())
 }
 
 /// Every saved chat message, oldest first.

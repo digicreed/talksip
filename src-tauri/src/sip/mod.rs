@@ -100,6 +100,18 @@ pub enum CallState {
     Ended,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(
+    not(has_pjsip),
+    allow(dead_code, reason = "the mock engine has no presence")
+)]
+pub enum PresenceState {
+    Unknown,
+    Online,
+    Offline,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SipEvent {
@@ -112,6 +124,16 @@ pub enum SipEvent {
         id: CallId,
         state: CallState,
         remote: String,
+    },
+    /// Online status of a watched contact.
+    #[cfg_attr(
+        not(has_pjsip),
+        allow(dead_code, reason = "the mock engine has no presence")
+    )]
+    Presence {
+        remote: String,
+        state: PresenceState,
+        note: Option<String>,
     },
     /// Voicemail status from the server.
     #[cfg_attr(
@@ -178,6 +200,8 @@ pub trait SipEngine: Send {
         Err(UNSUPPORTED.into())
     }
     fn stop_recording(&mut self) {}
+    /// Replaces the contacts whose online status is watched.
+    fn set_buddies(&mut self, _targets: &[String]) {}
     /// Sends a text message to a number or SIP address.
     fn send_message(&mut self, _target: &str, _text: &str) -> SipResult<()> {
         Err(UNSUPPORTED.into())

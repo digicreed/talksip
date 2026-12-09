@@ -46,9 +46,13 @@ pub struct Settings {
     pub codecs: Vec<String>,
     /// WAV file to ring with; `None` uses the built-in ring.
     pub ringtone: Option<String>,
+    /// Watch contacts' online status (SIP presence).
+    pub presence: bool,
+    /// Open `tel:` and `sip:` links. Mirrors the registry, not the file.
+    pub handle_links: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
     pub name: String,
     /// A number, or a full SIP address such as `alice@example.com`.
@@ -103,6 +107,8 @@ impl Default for Settings {
             ice: false,
             codecs: Vec::new(),
             ringtone: None,
+            presence: false,
+            handle_links: false,
         }
     }
 }

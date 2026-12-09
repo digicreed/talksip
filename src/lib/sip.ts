@@ -5,6 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type Transport = "udp" | "tcp" | "tls";
 export type MediaEncryption = "disabled" | "optional" | "mandatory";
 export type RegState = "unregistered" | "registering" | "registered" | "failed";
+export type PresenceState = "unknown" | "online" | "offline";
 export type CallState = "calling" | "ringing" | "incoming" | "active" | "held" | "ended";
 
 export interface AccountConfig {
@@ -21,6 +22,7 @@ export type SipEvent =
   | { type: "call"; id: number; state: CallState; remote: string }
   | { type: "transfer"; id: number; ok: boolean; reason: string | null }
   | { type: "voicemail"; waiting: boolean; new: number }
+  | { type: "presence"; remote: string; state: PresenceState; note: string | null }
   | { type: "messagefailed"; remote: string; reason: string };
 
 /** False when the UI is opened in a plain browser instead of the Tauri window. */
@@ -63,7 +65,28 @@ export interface Settings {
   codecs: string[];
   /** Path of a WAV file to ring with; null for the built-in ring. */
   ringtone: string | null;
+  /** Watch contacts' online status. */
+  presence: boolean;
+  /** Open tel: and sip: links with Talk SIP. */
+  handleLinks: boolean;
 }
+
+export interface ImportSummary {
+  /** Contacts added or updated. */
+  contacts: number;
+  account: boolean;
+  settings: boolean;
+}
+
+/** What to dial from a phone link the app was started with, once. */
+export const pendingDialTake = () => invoke<string | null>("pending_dial_take");
+/** A phone link was opened while the app was running. */
+export const onDialRequest = (handler: (target: string) => void): Promise<UnlistenFn> =>
+  listen<string>("dial-request", (e) => handler(e.payload));
+/** Saves settings, contacts and the account (no password) to a file; null when cancelled. */
+export const exportData = () => invoke<string | null>("export_data");
+/** Loads a backup file; null when cancelled. */
+export const importData = () => invoke<ImportSummary | null>("import_data");
 
 export interface ChatMessage {
   /** The other party: a number or SIP address. */

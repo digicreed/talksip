@@ -11,8 +11,10 @@ A lightweight, open-source SIP softphone for the desktop, by Talkloop.
 > indicator, custom ringtone, saved account (password in Windows Credential
 > Manager), call log, contacts, audio device and level settings including
 > WASAPI devices, STUN, ICE, optional TLS certificate verification, system
-> tray and start with Windows. Not there yet: an installer, multiple
-> accounts, video, presence, and the rest of the checklist below.
+> tray and start with Windows, contact presence, click-to-call for `tel:`
+> and `sip:` links, and import/export of settings and contacts. Not there
+> yet: an installer, multiple accounts, video, and the rest of the
+> checklist below.
 
 ## Stack
 
@@ -60,10 +62,10 @@ and set `TALKSIP_TEST_TLS_PORT=5061`. Without it, the build prints a warning and
 5. ~~TLS verification, SRTP, STUN/ICE, codec selection~~ (done; interop testing against real PBXs still open)
 6. Signed installer and auto-update
 7. Audio quality and parity: ~~Opus, WASAPI devices, call waiting, custom
-   ringtone, voicemail indicator~~ (done); separate ring device, presence,
-   import/export, shortcuts editor
-8. Beyond audio: ~~text messaging~~ (done); multiple accounts, click-to-call
-   (`tel:`/`sip:` links), video
+   ringtone, voicemail indicator, presence, import/export~~ (done);
+   separate ring device, shortcuts editor
+8. Beyond audio: ~~text messaging, click-to-call (`tel:`/`sip:` links)~~
+   (done); multiple accounts, video
 
 ## MicroSIP parity checklist
 

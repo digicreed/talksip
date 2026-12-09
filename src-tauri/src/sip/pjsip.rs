@@ -7,8 +7,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Mutex;
 
 use super::{
-    AccountConfig, AudioDevice, CallId, CallState, Codec, EventSink, MediaEncryption, RegState,
-    SipEngine, SipEvent, SipResult, Transport,
+    AccountConfig, AudioDevice, CallId, CallState, Codec, EventSink, MediaEncryption,
+    PresenceState, RegState, SipEngine, SipEvent, SipResult, Transport,
 };
 
 /// Mirrors `ts_event` in `talksip_pj.h`.
@@ -28,6 +28,7 @@ const TS_EVENT_TRANSFER: c_int = 2;
 const TS_EVENT_VOICEMAIL: c_int = 3;
 const TS_EVENT_MESSAGE: c_int = 4;
 const TS_EVENT_MESSAGE_FAILED: c_int = 5;
+const TS_EVENT_PRESENCE: c_int = 6;
 
 type EventCallback = extern "C" fn(*const TsEvent, *mut c_void);
 
@@ -63,6 +64,8 @@ unsafe extern "C" {
     fn ts_set_single_call(enabled: c_int);
     fn ts_send_message(uri: *const c_char, text: *const c_char) -> c_int;
     fn ts_set_ringtone(path: *const c_char) -> c_int;
+    fn ts_buddies_clear();
+    fn ts_buddy_add(uri: *const c_char) -> c_int;
     fn ts_set_stun(server: *const c_char) -> c_int;
     fn ts_codec_count() -> c_int;
     fn ts_codec_info(index: c_int, id: *mut c_char, len: c_int, priority: *mut c_int) -> c_int;
@@ -164,6 +167,17 @@ extern "C" fn on_event(event: *const TsEvent, user: *mut c_void) {
             return sink(SipEvent::Voicemail {
                 waiting: event.state == 1,
                 new: event.code.max(0) as u32,
+            });
+        }
+        TS_EVENT_PRESENCE => {
+            return sink(SipEvent::Presence {
+                remote: remote_label(&field(&event.remote)),
+                state: match event.state {
+                    1 => PresenceState::Online,
+                    2 => PresenceState::Offline,
+                    _ => PresenceState::Unknown,
+                },
+                note: reason,
             });
         }
         TS_EVENT_MESSAGE => {
@@ -440,6 +454,18 @@ impl SipEngine for PjsipEngine {
     fn set_auto_answer(&mut self, enabled: bool) {
         // SAFETY: sets a flag in the shim.
         unsafe { ts_set_auto_answer(c_int::from(enabled)) }
+    }
+
+    fn set_buddies(&mut self, targets: &[String]) {
+        // SAFETY: no arguments; a no-op when pjsua is not running.
+        unsafe { ts_buddies_clear() };
+        for target in targets {
+            // Contacts that cannot be turned into an address are skipped.
+            if let Ok(uri) = self.call_uri(target).and_then(|uri| c_string(&uri)) {
+                // SAFETY: `uri` is a valid C string; pjsua copies it.
+                unsafe { ts_buddy_add(uri.as_ptr()) };
+            }
+        }
     }
 
     fn send_message(&mut self, target: &str, text: &str) -> SipResult<()> {
@@ -757,6 +783,21 @@ mod tests {
                 break;
             }
         }
+
+        // Presence: watching our own port gets an answer from ourselves.
+        engine.set_buddies(&[format!("sip:127.0.0.1:{port}")]);
+        loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for presence");
+            if let SipEvent::Presence { remote, state, .. } = event
+                && state != PresenceState::Unknown
+            {
+                assert_eq!(remote, format!("127.0.0.1:{port}"));
+                break;
+            }
+        }
+        engine.set_buddies(&[]);
 
         // Ringtone: a missing file is refused, a valid WAV is accepted.
         assert!(

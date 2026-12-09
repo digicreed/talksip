@@ -462,6 +462,24 @@ static void on_pager_status(pjsua_call_id call_id, const pj_str_t *to,
     g_cb(&ev, g_user);
 }
 
+static void on_buddy_state(pjsua_buddy_id buddy_id)
+{
+    pjsua_buddy_info info;
+    ts_event ev;
+
+    if (!g_cb || pjsua_buddy_get_info(buddy_id, &info) != PJ_SUCCESS)
+        return;
+
+    pj_bzero(&ev, sizeof(ev));
+    ev.kind = TS_EVENT_PRESENCE;
+    ev.state = info.status == PJSUA_BUDDY_STATUS_ONLINE    ? TS_PRESENCE_ONLINE
+               : info.status == PJSUA_BUDDY_STATUS_OFFLINE ? TS_PRESENCE_OFFLINE
+                                                           : TS_PRESENCE_UNKNOWN;
+    copy_pj_str(ev.remote, sizeof(ev.remote), &info.uri);
+    copy_pj_str(ev.reason, sizeof(ev.reason), &info.status_text);
+    g_cb(&ev, g_user);
+}
+
 static void on_reg_state2(pjsua_acc_id acc_id, pjsua_reg_info *info)
 {
     pjsua_acc_info ai;
@@ -517,6 +535,7 @@ int ts_init(int null_audio, int verify_tls, ts_event_cb cb, void *user)
     cfg.cb.on_reg_state2 = &on_reg_state2;
     cfg.cb.on_call_transfer_status = &on_call_transfer_status;
     cfg.cb.on_mwi_info = &on_mwi_info;
+    cfg.cb.on_buddy_state = &on_buddy_state;
     cfg.cb.on_pager = &on_pager;
     cfg.cb.on_pager_status = &on_pager_status;
 
@@ -861,6 +880,35 @@ int ts_send_message(const char *uri, const char *text)
         return PJSIP_EINVALIDURI;
     return pjsua_im_send(g_acc != PJSUA_INVALID_ID ? g_acc : g_local_acc, &to,
                          NULL, &content, NULL, NULL);
+}
+
+void ts_buddies_clear(void)
+{
+    pjsua_buddy_id ids[PJSUA_MAX_BUDDIES];
+    unsigned count = PJ_ARRAY_SIZE(ids), i;
+
+    if (!g_running)
+        return;
+    ensure_thread();
+    if (pjsua_enum_buddies(ids, &count) != PJ_SUCCESS)
+        return;
+    for (i = 0; i < count; ++i)
+        pjsua_buddy_del(ids[i]);
+}
+
+int ts_buddy_add(const char *uri)
+{
+    pjsua_buddy_config cfg;
+
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    ensure_thread();
+    if (pjsua_verify_sip_url(uri) != PJ_SUCCESS)
+        return PJSIP_EINVALIDURI;
+    pjsua_buddy_config_default(&cfg);
+    cfg.uri = pj_str((char *)uri);
+    cfg.subscribe = PJ_TRUE;
+    return pjsua_buddy_add(&cfg, NULL);
 }
 
 int ts_set_ringtone(const char *path)

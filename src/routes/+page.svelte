@@ -30,6 +30,7 @@
     CallState,
     ChatMessage,
     Contact,
+    PresenceState,
     RegState,
     Settings,
     SipEvent,
@@ -95,6 +96,9 @@
   let chatPeer = $state<string | null>(null);
   const unreadTotal = $derived(Object.values(unread).reduce((sum, n) => sum + n, 0));
   let voicemail = $state<{ waiting: boolean; new: number } | null>(null);
+  // Online status per contact number, when the server reports it.
+  let presence = $state<Record<string, { state: PresenceState; note: string | null }>>({});
+  let notice = $state("");
   /** Typing a number during a call: for a second call, or a transfer target. */
   let entry = $state<"add" | "transfer" | null>(null);
   let conference = $state(false);
@@ -189,6 +193,10 @@
       }
       return;
     }
+    if (e.type === "presence") {
+      presence[e.remote] = { state: e.state, note: e.note };
+      return;
+    }
     if (e.type === "voicemail") {
       voicemail = e;
       return;
@@ -225,12 +233,14 @@
     const unlisten = sip.onEvent(handleEvent);
     const unlistenLog = sip.onCallLogged((record) => logs.unshift(record));
     const unlistenChat = sip.onChatMessage(onChatMessage);
+    const unlistenDial = sip.onDialRequest(prefill);
     // Register the saved account only once events can be received.
     unlisten.then(() => run(restore));
     return () => {
       unlisten.then((stop) => stop());
       unlistenLog.then((stop) => stop());
       unlistenChat.then((stop) => stop());
+      unlistenDial.then((stop) => stop());
     };
   });
 
@@ -239,8 +249,37 @@
     logs = await sip.callLogGet();
     contacts = await sip.contactsGet();
     messages = await sip.messagesGet();
+    const link = await sip.pendingDialTake();
+    if (link) prefill(link);
     const saved = await sip.accountGet();
     if (saved) await register({ ...saved, password: "" });
+  }
+
+  /** Puts a number from a phone link in the dialer; the user presses Call. */
+  function prefill(target: string) {
+    if (calls.length) return;
+    tab = "keypad";
+    number = target;
+  }
+
+  function exportData() {
+    run(async () => {
+      const path = await sip.exportData();
+      if (path) notice = `Saved to ${path.split(/[\\/]/).pop()}`;
+    });
+  }
+
+  function importData() {
+    run(async () => {
+      const summary = await sip.importData();
+      if (!summary) return;
+      const parts = [`${summary.contacts} ${summary.contacts === 1 ? "contact" : "contacts"}`];
+      if (summary.settings) parts.push("settings");
+      if (summary.account) parts.push("account");
+      // Pick everything up again, including registering an imported account.
+      await restore();
+      notice = `Imported ${parts.join(", ")}`;
+    });
   }
 
   /** An empty password tells the core to use the one it has stored. */
@@ -252,6 +291,7 @@
 
   async function run(action: () => Promise<unknown>) {
     error = "";
+    notice = "";
     try {
       await action();
     } catch (e) {
@@ -469,6 +509,8 @@
         <button role="menuitemcheckbox" aria-checked={!!settings?.alwaysOnTop} disabled={!settings} onclick={() => menu(toggleAlwaysOnTop)}>
           Always on top <kbd>{settings?.alwaysOnTop ? "On" : "Off"}</kbd>
         </button>
+        <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(exportData)}>Export…</button>
+        <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(importData)}>Import…</button>
         <hr />
         <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(() => sip.exitApp())}>
           Exit <kbd>Ctrl+Q</kbd>
@@ -509,7 +551,7 @@
             spellcheck="false"
           />
           <div class="state" class:error={!!error}>
-            {error || (entry && call ? `${nameFor(call.remote)} stays on the line` : dnd ? "Do Not Disturb is on" : voicemailLabel || " ")}
+            {error || (entry && call ? `${nameFor(call.remote)} stays on the line` : notice ? notice : dnd ? "Do Not Disturb is on" : voicemailLabel || " ")}
           </div>
         {/if}
       </div>
@@ -654,12 +696,18 @@
         <button class="add" title="New contact" onclick={() => (editingContact = "new")}><Plus size={16} /></button>
       </div>
       {#each shownContacts as { contact, index }}
+        {@const status = presence[contact.number]}
         <div class="item">
           <button class="open" onclick={() => dial(contact.number)} disabled={!!call} title="Call">
-            <span class="badge in">{contact.name.charAt(0).toUpperCase()}</span>
+            <span class="badge in">
+              {contact.name.charAt(0).toUpperCase()}
+              {#if status && status.state !== "unknown"}
+                <span class="presence {status.state}" title={status.note || status.state}></span>
+              {/if}
+            </span>
             <span class="who">
               <span class="title">{contact.name}</span>
-              <span class="sub">{contact.number}</span>
+              <span class="sub">{contact.number}{#if status?.note}{" · "}{status.note}{/if}</span>
             </span>
           </button>
           <button class="edit" title="Edit" onclick={() => (editingContact = index)}><Pencil size={14} /></button>

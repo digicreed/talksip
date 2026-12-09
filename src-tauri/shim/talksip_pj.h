@@ -23,8 +23,11 @@ enum {
     TS_EVENT_TRANSFER = 2,
     TS_EVENT_VOICEMAIL = 3,
     TS_EVENT_MESSAGE = 4,
-    TS_EVENT_MESSAGE_FAILED = 5
+    TS_EVENT_MESSAGE_FAILED = 5,
+    /* remote is the contact, state a TS_PRESENCE_*, reason their note. */
+    TS_EVENT_PRESENCE = 6
 };
+enum { TS_PRESENCE_UNKNOWN = 0, TS_PRESENCE_ONLINE = 1, TS_PRESENCE_OFFLINE = 2 };
 enum { TS_REG_UNREGISTERED = 0, TS_REG_REGISTERED = 1, TS_REG_FAILED = 2 };
 enum {
     TS_CALL_CALLING = 0,
@@ -101,6 +104,11 @@ int ts_codec_set_priority(const char *id, int priority);
 /* Sends a text message (SIP MESSAGE). Failures arrive later as
  * TS_EVENT_MESSAGE_FAILED. */
 int ts_send_message(const char *uri, const char *text);
+
+/* Contacts whose online status is watched (SIP presence). Results arrive
+ * as TS_EVENT_PRESENCE. */
+void ts_buddies_clear(void);
+int ts_buddy_add(const char *uri);
 
 /* Plays a 16-bit PCM WAV file, looped, instead of the built-in ring.
  * An empty path restores the built-in ring. */

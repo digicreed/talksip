@@ -1,5 +1,6 @@
 mod commands;
 mod history;
+mod links;
 mod sip;
 mod state;
 mod storage;
@@ -22,6 +23,8 @@ const SIP_EVENT: &str = "sip-event";
 const CALL_LOGGED_EVENT: &str = "call-logged";
 /// A text message arrived; the payload is the saved `ChatMessage`.
 const CHAT_EVENT: &str = "chat-message";
+/// A phone link was opened while running; the payload is what to dial.
+const DIAL_EVENT: &str = "dial-request";
 /// Passed by the autostart entry so a login launch starts in the tray.
 const MINIMIZED_ARG: &str = "--minimized";
 
@@ -91,8 +94,12 @@ pub fn run() {
     tauri::Builder::default()
         // Must be first: a second launch only raises the running window, since
         // two instances would fight over the SIP account.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             show_main_window(app);
+            // The second launch may have been Windows opening a phone link.
+            if let Some(target) = args.iter().find_map(|arg| links::parse_dial_link(arg)) {
+                let _ = app.emit(DIAL_EVENT, target);
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -142,7 +149,13 @@ pub fn run() {
                     let _ = window.show();
                 }
             }
-            app.manage(AppState::new(engine, settings));
+            let state = AppState::new(engine, settings);
+            if let Ok(mut pending) = state.pending_dial.lock() {
+                *pending = std::env::args()
+                    .skip(1)
+                    .find_map(|arg| links::parse_dial_link(&arg));
+            }
+            app.manage(state);
             build_tray(app.handle())?;
             Ok(())
         })
@@ -184,6 +197,9 @@ pub fn run() {
             commands::message_send,
             commands::messages_clear,
             commands::ringtone_pick,
+            commands::pending_dial_take,
+            commands::export_data,
+            commands::import_data,
             commands::exit_app,
         ])
         .build(tauri::generate_context!())

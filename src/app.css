@@ -328,3 +328,21 @@ button:disabled {
   background: var(--accent);
   border-radius: 999px;
 }
+
+/* Contact online status, on the corner of the avatar. */
+.badge {
+  position: relative;
+}
+.presence {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 10px;
+  height: 10px;
+  background: var(--muted);
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+}
+.presence.online {
+  background: var(--accent);
+}
