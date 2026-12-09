@@ -1,6 +1,6 @@
 [package]
 name = "talksip"
-version = "0.1.2"
+version = "0.1.3"
 description = "TalkSIP by Talkloop - a lightweight open-source SIP softphone"
 authors = ["Talkloop"]
 license = "GPL-3.0-or-later"

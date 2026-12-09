@@ -1,6 +1,6 @@
 {
   "name": "talksip",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "TalkSIP by Talkloop - a lightweight open-source SIP softphone",
   "type": "module",
   "scripts": {
