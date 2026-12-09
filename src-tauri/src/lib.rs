@@ -1,0 +1,147 @@
+mod commands;
+mod sip;
+mod state;
+mod storage;
+
+use std::sync::Arc;
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_autostart::MacosLauncher;
+
+use sip::{CallState, EventSink, SipEngine, SipEvent};
+use state::AppState;
+use storage::{SETTINGS_FILE, Settings};
+
+/// Name of the event the UI listens on for registration and call updates.
+const SIP_EVENT: &str = "sip-event";
+/// Passed by the autostart entry so a login launch starts in the tray.
+const MINIMIZED_ARG: &str = "--minimized";
+
+#[cfg(has_pjsip)]
+fn create_engine(sink: EventSink) -> sip::SipResult<Box<dyn SipEngine>> {
+    Ok(Box::new(sip::pjsip::PjsipEngine::start(sink, false)?))
+}
+
+#[cfg(not(has_pjsip))]
+fn create_engine(sink: EventSink) -> sip::SipResult<Box<dyn SipEngine>> {
+    Ok(Box::new(sip::mock::MockEngine::new(sink)))
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Talk SIP", true, None::<&str>)?;
+    let exit = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &exit])?;
+
+    let mut tray = TrayIconBuilder::new()
+        .tooltip("Talk SIP")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main_window(app),
+            "exit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        // Must be first: a second launch only raises the running window, since
+        // two instances would fight over the SIP account.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec![MINIMIZED_ARG]),
+        ))
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let sink: EventSink = Arc::new(move |event| {
+                // Bring the dialer forward so an incoming call can be answered.
+                if let SipEvent::Call {
+                    state: CallState::Incoming,
+                    ..
+                } = event
+                {
+                    show_main_window(&handle);
+                }
+                let _ = handle.emit(SIP_EVENT, event);
+            });
+
+            let settings: Settings = storage::load(app.handle(), SETTINGS_FILE).unwrap_or_default();
+            let mut engine = create_engine(sink)?;
+            // A device that has since been unplugged must not stop the app.
+            if let Err(e) = commands::apply_audio(engine.as_mut(), &settings, false) {
+                eprintln!("could not apply audio settings: {e}");
+            }
+
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_always_on_top(settings.always_on_top);
+                if !std::env::args().any(|arg| arg == MINIMIZED_ARG) {
+                    let _ = window.show();
+                }
+            }
+            app.manage(AppState::new(engine, settings));
+            build_tray(app.handle())?;
+            Ok(())
+        })
+        // Closing the window keeps the phone running in the tray.
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::account_get,
+            commands::account_remove,
+            commands::sip_register,
+            commands::sip_unregister,
+            commands::sip_make_call,
+            commands::sip_answer,
+            commands::sip_hangup,
+            commands::sip_set_hold,
+            commands::sip_send_dtmf,
+            commands::set_dnd,
+            commands::set_auto_answer,
+            commands::set_mute,
+            commands::audio_devices,
+            commands::settings_get,
+            commands::settings_set,
+            commands::exit_app,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Talk SIP")
+        .run(|app, event| {
+            if let RunEvent::Exit = event
+                && let Ok(mut engine) = app.state::<AppState>().engine.lock()
+            {
+                engine.shutdown();
+            }
+        });
+}

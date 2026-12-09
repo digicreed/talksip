@@ -1,0 +1,585 @@
+//! Real SIP engine: pjsua behind the C shim in `shim/talksip_pj.c`.
+//!
+//! pjsua is a process-wide singleton, so only one [`PjsipEngine`] can exist
+//! at a time.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::Mutex;
+
+use super::{
+    AccountConfig, AudioDevice, CallId, CallState, EventSink, MediaEncryption, RegState, SipEngine,
+    SipEvent, SipResult, Transport,
+};
+
+/// Mirrors `ts_event` in `talksip_pj.h`.
+#[repr(C)]
+struct TsEvent {
+    kind: c_int,
+    state: c_int,
+    call_id: c_int,
+    code: c_int,
+    remote: [c_char; 256],
+    reason: [c_char; 128],
+}
+
+const TS_EVENT_REGISTRATION: c_int = 0;
+
+type EventCallback = extern "C" fn(*const TsEvent, *mut c_void);
+
+unsafe extern "C" {
+    fn ts_init(null_audio: c_int, cb: EventCallback, user: *mut c_void) -> c_int;
+    fn ts_shutdown();
+    #[cfg(test)]
+    fn ts_local_port() -> c_int;
+    fn ts_register(
+        id: *const c_char,
+        reg_uri: *const c_char,
+        username: *const c_char,
+        password: *const c_char,
+        srtp: c_int,
+    ) -> c_int;
+    fn ts_has_tls() -> c_int;
+    fn ts_unregister() -> c_int;
+    fn ts_make_call(uri: *const c_char, call_id: *mut c_int) -> c_int;
+    fn ts_answer(call_id: c_int) -> c_int;
+    fn ts_hangup(call_id: c_int) -> c_int;
+    fn ts_set_hold(call_id: c_int, hold: c_int) -> c_int;
+    fn ts_dtmf(call_id: c_int, digits: *const c_char) -> c_int;
+    fn ts_set_dnd(enabled: c_int);
+    fn ts_set_auto_answer(enabled: c_int);
+    #[cfg(test)]
+    fn ts_set_single_call(enabled: c_int);
+    fn ts_audio_device_count() -> c_int;
+    fn ts_audio_device_info(
+        index: c_int,
+        name: *mut c_char,
+        len: c_int,
+        inputs: *mut c_int,
+        outputs: *mut c_int,
+    ) -> c_int;
+    fn ts_set_audio_devices(capture: c_int, playback: c_int) -> c_int;
+    fn ts_set_levels(mic: f32, speaker: f32);
+    fn ts_strerror(status: c_int, buf: *mut c_char, len: c_int);
+}
+
+/// Address of record of the account being registered. Read by the event
+/// callback, which runs on pjsip threads and must not touch the engine lock.
+static CURRENT_AOR: Mutex<String> = Mutex::new(String::new());
+
+fn check(status: c_int) -> SipResult<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    let mut buf = [0 as c_char; 160];
+    // SAFETY: the buffer is valid for `len` bytes and ts_strerror NUL-terminates it.
+    let message = unsafe {
+        ts_strerror(status, buf.as_mut_ptr(), buf.len() as c_int);
+        CStr::from_ptr(buf.as_ptr())
+    };
+    Err(message.to_string_lossy().into_owned())
+}
+
+fn c_string(value: &str) -> SipResult<CString> {
+    CString::new(value).map_err(|_| "Value contains an invalid character".to_string())
+}
+
+fn field(chars: &[c_char]) -> String {
+    let bytes: Vec<u8> = chars
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Reduces `"Alice" <sip:100@pbx.example.com;transport=tcp>` to `100`.
+fn remote_label(raw: &str) -> String {
+    let after_scheme = raw
+        .split_once("sips:")
+        .or_else(|| raw.split_once("sip:"))
+        .map_or(raw, |(_, rest)| rest);
+    let end = after_scheme
+        .find(['@', '>', ';'])
+        .unwrap_or(after_scheme.len());
+    let label = after_scheme[..end].trim();
+    if label.is_empty() {
+        raw.to_string()
+    } else {
+        label.to_string()
+    }
+}
+
+extern "C" fn on_event(event: *const TsEvent, user: *mut c_void) {
+    // SAFETY: the shim passes a valid event for the duration of the call, and
+    // `user` is the `EventSink` leaked in `PjsipEngine::start`.
+    let (event, sink) = unsafe { (&*event, &*(user as *const EventSink)) };
+    let reason = Some(field(&event.reason)).filter(|r| !r.is_empty());
+
+    if event.kind == TS_EVENT_REGISTRATION {
+        let state = match event.state {
+            1 => RegState::Registered,
+            2 => RegState::Failed,
+            _ => RegState::Unregistered,
+        };
+        let account = CURRENT_AOR.lock().map(|a| a.clone()).unwrap_or_default();
+        sink(SipEvent::Registration {
+            state,
+            account,
+            reason: reason.map(|r| format!("{r} ({})", event.code)),
+        });
+        return;
+    }
+
+    let state = match event.state {
+        0 => CallState::Calling,
+        1 => CallState::Ringing,
+        2 => CallState::Incoming,
+        3 => CallState::Active,
+        4 => CallState::Held,
+        _ => CallState::Ended,
+    };
+    sink(SipEvent::Call {
+        id: event.call_id as CallId,
+        state,
+        remote: remote_label(&field(&event.remote)),
+    });
+}
+
+struct Account {
+    domain: String,
+    /// `;transport=tcp` or `;transport=tls`, empty for UDP.
+    uri_param: &'static str,
+}
+
+pub struct PjsipEngine {
+    sink: EventSink,
+    account: Option<Account>,
+    /// Set when running on the silent test device, which must stay selected.
+    null_audio: bool,
+}
+
+impl PjsipEngine {
+    /// Starts pjsua. `null_audio` replaces the sound card with a silent
+    /// device, for tests and machines without audio hardware.
+    pub fn start(sink: EventSink, null_audio: bool) -> SipResult<Self> {
+        // pjsua keeps calling back until shutdown, so the sink it holds is
+        // leaked rather than tied to this value's lifetime.
+        let user = Box::into_raw(Box::new(sink.clone())) as *mut c_void;
+        // SAFETY: `on_event` matches the shim's callback type and `user`
+        // stays valid for the rest of the process.
+        check(unsafe { ts_init(c_int::from(null_audio), on_event, user) })
+            .map_err(|e| format!("Could not start the SIP engine: {e}"))?;
+        Ok(Self {
+            sink,
+            account: None,
+            null_audio,
+        })
+    }
+
+    /// UDP port the SIP transport is bound to.
+    #[cfg(test)]
+    fn local_port(&self) -> u16 {
+        // SAFETY: no arguments; returns 0 when pjsua is not running.
+        unsafe { ts_local_port() as u16 }
+    }
+
+    fn call_uri(&self, target: &str) -> SipResult<String> {
+        let target: String = target.split_whitespace().collect();
+        if target.is_empty() {
+            return Err("Enter a number to call".into());
+        }
+        if target.starts_with("sip:") || target.starts_with("sips:") {
+            return Ok(target);
+        }
+        if target.contains('@') {
+            return Ok(format!("sip:{target}"));
+        }
+        let account = self.account.as_ref().ok_or("No account registered")?;
+        Ok(format!(
+            "sip:{target}@{}{}",
+            account.domain, account.uri_param
+        ))
+    }
+}
+
+impl SipEngine for PjsipEngine {
+    fn register(&mut self, account: AccountConfig) -> SipResult<()> {
+        let username = account.username.trim();
+        let domain = account.domain.trim();
+        if username.is_empty() || domain.is_empty() {
+            return Err("Username and domain are required".into());
+        }
+        let uri_param = match account.transport {
+            Transport::Udp => "",
+            Transport::Tcp => ";transport=tcp",
+            // SAFETY: no arguments.
+            Transport::Tls if unsafe { ts_has_tls() } == 0 => {
+                return Err("This build of PJSIP has no TLS support".into());
+            }
+            Transport::Tls => ";transport=tls",
+        };
+        let srtp: c_int = match account.media_encryption {
+            MediaEncryption::Disabled => 0,
+            MediaEncryption::Optional => 1,
+            MediaEncryption::Mandatory => 2,
+        };
+
+        let aor = account.aor();
+        let display_name = account.display_name.trim().replace(['"', '<', '>'], "");
+        let id = if display_name.is_empty() {
+            format!("sip:{aor}")
+        } else {
+            format!("\"{display_name}\" <sip:{aor}>")
+        };
+        let (id, reg_uri, user, password) = (
+            c_string(&id)?,
+            c_string(&format!("sip:{domain}{uri_param}"))?,
+            c_string(username)?,
+            c_string(&account.password)?,
+        );
+
+        if let Ok(mut current) = CURRENT_AOR.lock() {
+            current.clone_from(&aor);
+        }
+        (self.sink)(SipEvent::Registration {
+            state: RegState::Registering,
+            account: aor.clone(),
+            reason: None,
+        });
+
+        // SAFETY: all four pointers are valid NUL-terminated strings for the
+        // duration of the call; the shim copies them.
+        let result = check(unsafe {
+            ts_register(
+                id.as_ptr(),
+                reg_uri.as_ptr(),
+                user.as_ptr(),
+                password.as_ptr(),
+                srtp,
+            )
+        });
+        match &result {
+            Ok(()) => {
+                self.account = Some(Account {
+                    domain: domain.to_string(),
+                    uri_param,
+                });
+            }
+            Err(reason) => {
+                self.account = None;
+                (self.sink)(SipEvent::Registration {
+                    state: RegState::Failed,
+                    account: aor,
+                    reason: Some(reason.clone()),
+                });
+            }
+        }
+        result
+    }
+
+    fn unregister(&mut self) -> SipResult<()> {
+        if self.account.take().is_none() {
+            return Ok(());
+        }
+        // SAFETY: no arguments.
+        let result = check(unsafe { ts_unregister() });
+        // pjsua does not report the unregistration of a deleted account.
+        (self.sink)(SipEvent::Registration {
+            state: RegState::Unregistered,
+            account: CURRENT_AOR.lock().map(|a| a.clone()).unwrap_or_default(),
+            reason: None,
+        });
+        result
+    }
+
+    fn make_call(&mut self, target: &str) -> SipResult<CallId> {
+        let uri = c_string(&self.call_uri(target)?)?;
+        let mut call_id: c_int = -1;
+        // SAFETY: `uri` is a valid C string and `call_id` a valid out pointer.
+        check(unsafe { ts_make_call(uri.as_ptr(), &mut call_id) })?;
+        Ok(call_id as CallId)
+    }
+
+    fn answer(&mut self, id: CallId) -> SipResult<()> {
+        // SAFETY: pjsua validates the call id.
+        check(unsafe { ts_answer(id as c_int) })
+    }
+
+    fn hangup(&mut self, id: CallId) -> SipResult<()> {
+        // SAFETY: pjsua validates the call id.
+        check(unsafe { ts_hangup(id as c_int) })
+    }
+
+    fn set_hold(&mut self, id: CallId, hold: bool) -> SipResult<()> {
+        // SAFETY: pjsua validates the call id.
+        check(unsafe { ts_set_hold(id as c_int, c_int::from(hold)) })
+    }
+
+    fn send_dtmf(&mut self, id: CallId, digits: &str) -> SipResult<()> {
+        let digits = c_string(digits)?;
+        // SAFETY: `digits` is a valid C string; pjsua validates the call id.
+        check(unsafe { ts_dtmf(id as c_int, digits.as_ptr()) })
+    }
+
+    fn set_dnd(&mut self, enabled: bool) {
+        // SAFETY: sets a flag in the shim.
+        unsafe { ts_set_dnd(c_int::from(enabled)) }
+    }
+
+    fn set_auto_answer(&mut self, enabled: bool) {
+        // SAFETY: sets a flag in the shim.
+        unsafe { ts_set_auto_answer(c_int::from(enabled)) }
+    }
+
+    fn audio_devices(&self) -> Vec<AudioDevice> {
+        // SAFETY: no arguments; returns 0 when pjsua is not running.
+        let count = unsafe { ts_audio_device_count() };
+        (0..count)
+            .filter_map(|index| {
+                let mut name = [0 as c_char; 128];
+                let (mut inputs, mut outputs) = (0, 0);
+                // SAFETY: the buffer and both out pointers are valid for the call.
+                let status = unsafe {
+                    ts_audio_device_info(
+                        index,
+                        name.as_mut_ptr(),
+                        name.len() as c_int,
+                        &mut inputs,
+                        &mut outputs,
+                    )
+                };
+                (status == 0).then(|| AudioDevice {
+                    name: field(&name),
+                    input: inputs > 0,
+                    output: outputs > 0,
+                })
+            })
+            .collect()
+    }
+
+    fn set_audio_devices(&mut self, input: Option<&str>, output: Option<&str>) -> SipResult<()> {
+        if self.null_audio {
+            return Ok(());
+        }
+        let devices = self.audio_devices();
+        let index_of = |name: Option<&str>, is_input: bool| -> c_int {
+            name.and_then(|name| {
+                devices
+                    .iter()
+                    .position(|d| d.name == name && if is_input { d.input } else { d.output })
+            })
+            .map_or(-1, |index| index as c_int)
+        };
+        // SAFETY: plain integers; -1 selects the system default.
+        check(unsafe { ts_set_audio_devices(index_of(input, true), index_of(output, false)) })
+    }
+
+    fn set_levels(&mut self, mic: f32, speaker: f32) {
+        // SAFETY: plain floats.
+        unsafe { ts_set_levels(mic.clamp(0.0, 4.0), speaker.clamp(0.0, 4.0)) }
+    }
+
+    fn shutdown(&mut self) {
+        self.account = None;
+        // SAFETY: safe to call more than once; a no-op when not running.
+        unsafe { ts_shutdown() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn remote_label_extracts_the_user_part() {
+        assert_eq!(remote_label("\"Alice\" <sip:100@pbx.example.com>"), "100");
+        assert_eq!(remote_label("sip:200@10.0.0.1;transport=tcp"), "200");
+        assert_eq!(remote_label("<sip:127.0.0.1:5060>"), "127.0.0.1:5060");
+        assert_eq!(remote_label("unknown"), "unknown");
+    }
+
+    /// Minimal UDP registrar: challenges the first REGISTER with 401, then
+    /// accepts any request that carries credentials for `1001`. Returns its
+    /// port and a flag set once such credentials were seen.
+    fn spawn_registrar() -> (u16, Arc<AtomicBool>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind registrar");
+        let port = socket.local_addr().unwrap().port();
+        let authenticated = Arc::new(AtomicBool::new(false));
+        let seen = authenticated.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok((len, from)) = socket.recv_from(&mut buf) {
+                let request = String::from_utf8_lossy(&buf[..len]).into_owned();
+                if !request.starts_with("REGISTER ") {
+                    continue;
+                }
+                let header = |name: &str| {
+                    request
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with(&format!("{name}:")))
+                        .map(str::to_string)
+                };
+                let authorized =
+                    header("authorization").is_some_and(|h| h.contains("username=\"1001\""));
+                let mut response = String::from(if authorized {
+                    "SIP/2.0 200 OK\r\n"
+                } else {
+                    "SIP/2.0 401 Unauthorized\r\n"
+                });
+                for name in ["via", "from", "call-id", "cseq"] {
+                    response += &format!("{}\r\n", header(name).unwrap());
+                }
+                response += &format!("{};tag=registrar\r\n", header("to").unwrap());
+                if authorized {
+                    seen.store(true, Ordering::SeqCst);
+                    for name in ["contact", "expires"] {
+                        if let Some(line) = header(name) {
+                            response += &format!("{line}\r\n");
+                        }
+                    }
+                } else {
+                    response += "WWW-Authenticate: Digest realm=\"test\", nonce=\"abc123\"\r\n";
+                }
+                response += "Content-Length: 0\r\n\r\n";
+                let _ = socket.send_to(response.as_bytes(), from);
+            }
+        });
+        (port, authenticated)
+    }
+
+    /// One test drives the whole engine, because pjsua is a process-wide
+    /// singleton. It registers against a local fake registrar, then calls our
+    /// own UDP port over loopback, so one pjsua instance holds both the
+    /// outgoing and the incoming leg. Real SIP signalling and media
+    /// negotiation, with a null sound device.
+    #[test]
+    fn registers_then_loopback_call_connects_holds_and_ends() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sink: EventSink = Arc::new(move |event| {
+            let _ = tx.lock().unwrap().send(event);
+        });
+        let mut engine = PjsipEngine::start(sink, true).expect("pjsua starts");
+        // A loopback call is two calls in one instance.
+        // SAFETY: sets a flag in the shim.
+        unsafe { ts_set_single_call(0) };
+        let port = engine.local_port();
+        assert_ne!(port, 0);
+
+        // Waits for `state` on call `id` (any call if None) and returns its id.
+        let wait = |id: Option<CallId>, state: CallState| -> CallId {
+            loop {
+                let event = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|_| panic!("timed out waiting for {state:?}"));
+                if let SipEvent::Call {
+                    id: got, state: s, ..
+                } = event
+                    && s == state
+                    && id.is_none_or(|want| want == got)
+                {
+                    return got;
+                }
+            }
+        };
+
+        assert!(
+            engine.make_call("100").is_err(),
+            "a bare number needs an account"
+        );
+
+        let (registrar_port, authenticated) = spawn_registrar();
+        let wait_reg = |state: RegState| loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("timed out waiting for {state:?}"));
+            if let SipEvent::Registration {
+                state: s,
+                account,
+                reason,
+            } = event
+            {
+                assert_ne!(s, RegState::Failed, "registration failed: {reason:?}");
+                if s == state {
+                    return account;
+                }
+            }
+        };
+        engine
+            .register(AccountConfig {
+                display_name: "Test User".into(),
+                username: "1001".into(),
+                domain: format!("127.0.0.1:{registrar_port}"),
+                password: "secret".into(),
+                transport: Transport::Udp,
+                media_encryption: MediaEncryption::Optional,
+            })
+            .expect("register");
+        wait_reg(RegState::Registering);
+        let account = wait_reg(RegState::Registered);
+        assert_eq!(account, format!("1001@127.0.0.1:{registrar_port}"));
+        assert!(
+            authenticated.load(Ordering::SeqCst),
+            "digest credentials were sent"
+        );
+
+        let outgoing = engine
+            .make_call(&format!("sip:127.0.0.1:{port}"))
+            .expect("call starts");
+        let incoming = wait(None, CallState::Incoming);
+        assert_ne!(incoming, outgoing);
+
+        engine.answer(incoming).expect("answer");
+        wait(Some(outgoing), CallState::Active);
+
+        engine.send_dtmf(outgoing, "12#").expect("dtmf");
+        engine.set_levels(0.0, 1.5);
+        assert!(
+            engine.audio_devices().iter().all(|d| !d.name.is_empty()),
+            "listed devices have names"
+        );
+
+        engine.set_hold(outgoing, true).expect("hold");
+        wait(Some(outgoing), CallState::Held);
+        engine.set_hold(outgoing, false).expect("resume");
+        wait(Some(outgoing), CallState::Active);
+
+        engine.hangup(outgoing).expect("hangup");
+        wait(Some(incoming), CallState::Ended);
+
+        // With DND on, the incoming leg is rejected and the caller sees it end.
+        engine.set_dnd(true);
+        let rejected = engine
+            .make_call(&format!("sip:127.0.0.1:{port}"))
+            .expect("call starts");
+        wait(Some(rejected), CallState::Ended);
+
+        engine.unregister().expect("unregister");
+        wait_reg(RegState::Unregistered);
+
+        // Optional: register over TLS against scripts/fake-tls-registrar.py.
+        if let Ok(tls_port) = std::env::var("TALKSIP_TEST_TLS_PORT") {
+            engine
+                .register(AccountConfig {
+                    display_name: String::new(),
+                    username: "1001".into(),
+                    domain: format!("127.0.0.1:{tls_port}"),
+                    password: "secret".into(),
+                    transport: Transport::Tls,
+                    media_encryption: MediaEncryption::Mandatory,
+                })
+                .expect("register over TLS");
+            wait_reg(RegState::Registered);
+            engine.unregister().expect("unregister");
+            wait_reg(RegState::Unregistered);
+        }
+
+        engine.shutdown();
+    }
+}

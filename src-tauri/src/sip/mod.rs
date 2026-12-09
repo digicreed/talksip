@@ -1,0 +1,133 @@
+//! SIP engine abstraction.
+//!
+//! Everything above this module (commands, UI) talks to [`SipEngine`] and
+//! receives [`SipEvent`]s. `pjsip::PjsipEngine` is the real engine; builds
+//! without a PJSIP install fall back to [`mock::MockEngine`].
+
+#[cfg(any(not(has_pjsip), test))]
+pub mod mock;
+#[cfg(has_pjsip)]
+pub mod pjsip;
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+pub type CallId = u32;
+pub type SipResult<T> = Result<T, String>;
+
+/// Callback the engine uses to push events to the UI. Called from engine threads.
+pub type EventSink = Arc<dyn Fn(SipEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Udp,
+    Tcp,
+    Tls,
+}
+
+/// SRTP policy for call audio.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaEncryption {
+    #[default]
+    Disabled,
+    Optional,
+    Mandatory,
+}
+
+/// Account settings. The password is accepted from the UI but never
+/// serialized, so it cannot reach the settings file or be echoed back to the
+/// webview; there is no `Debug` impl, to keep it out of logs.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountConfig {
+    pub display_name: String,
+    pub username: String,
+    pub domain: String,
+    #[serde(default, skip_serializing)]
+    pub password: String,
+    pub transport: Transport,
+    #[serde(default)]
+    pub media_encryption: MediaEncryption,
+}
+
+/// A sound device as listed by the engine.
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioDevice {
+    pub name: String,
+    pub input: bool,
+    pub output: bool,
+}
+
+impl AccountConfig {
+    /// Address of record, e.g. `1001@pbx.example.com`.
+    pub fn aor(&self) -> String {
+        format!("{}@{}", self.username.trim(), self.domain.trim())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegState {
+    Unregistered,
+    Registering,
+    Registered,
+    #[cfg_attr(
+        not(has_pjsip),
+        allow(dead_code, reason = "the mock engine never fails")
+    )]
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallState {
+    Calling,
+    Ringing,
+    Incoming,
+    Active,
+    Held,
+    Ended,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SipEvent {
+    Registration {
+        state: RegState,
+        account: String,
+        reason: Option<String>,
+    },
+    Call {
+        id: CallId,
+        state: CallState,
+        remote: String,
+    },
+}
+
+pub trait SipEngine: Send {
+    fn register(&mut self, account: AccountConfig) -> SipResult<()>;
+    fn unregister(&mut self) -> SipResult<()>;
+    fn make_call(&mut self, target: &str) -> SipResult<CallId>;
+    fn answer(&mut self, id: CallId) -> SipResult<()>;
+    fn hangup(&mut self, id: CallId) -> SipResult<()>;
+    fn set_hold(&mut self, id: CallId, hold: bool) -> SipResult<()>;
+    fn send_dtmf(&mut self, id: CallId, digits: &str) -> SipResult<()>;
+    /// Do Not Disturb: incoming calls are rejected with 486 Busy Here.
+    fn set_dnd(&mut self, enabled: bool);
+    /// Auto Answer: incoming calls are answered without user action.
+    fn set_auto_answer(&mut self, enabled: bool);
+    /// Hangs up calls and unregisters. Called once when the app exits.
+    fn shutdown(&mut self) {}
+    fn audio_devices(&self) -> Vec<AudioDevice> {
+        Vec::new()
+    }
+    /// Selects devices by name; `None` or an unknown name means the default.
+    fn set_audio_devices(&mut self, _input: Option<&str>, _output: Option<&str>) -> SipResult<()> {
+        Ok(())
+    }
+    /// 1.0 is unchanged; a mic level of 0.0 mutes.
+    fn set_levels(&mut self, _mic: f32, _speaker: f32) {}
+}

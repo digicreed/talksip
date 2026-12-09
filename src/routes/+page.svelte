@@ -1,0 +1,810 @@
+<script lang="ts">
+  import "@fontsource-variable/plus-jakarta-sans";
+  import "../app.css";
+  import { onMount } from "svelte";
+  import {
+    Clock,
+    Delete,
+    EllipsisVertical,
+    Grip,
+    Mic,
+    MicOff,
+    Pause,
+    Phone,
+    PhoneIncoming,
+    PhoneOff,
+    PhoneOutgoing,
+    Play,
+    RotateCcw,
+    Users,
+  } from "@lucide/svelte";
+  import * as sip from "$lib/sip";
+  import type { AccountConfig, CallState, RegState, Settings, SipEvent } from "$lib/sip";
+  import AccountDialog from "$lib/AccountDialog.svelte";
+  import SettingsDialog from "$lib/SettingsDialog.svelte";
+
+  type Tab = "keypad" | "recents" | "contacts";
+  type LogEntry = { remote: string; direction: "in" | "out"; at: Date };
+
+  const TABS = [
+    { id: "keypad", label: "Keypad", icon: Grip },
+    { id: "recents", label: "Recents", icon: Clock },
+    { id: "contacts", label: "Contacts", icon: Users },
+  ] as const;
+  const KEYS: [string, string][] = [
+    ["1", ""], ["2", "ABC"], ["3", "DEF"],
+    ["4", "GHI"], ["5", "JKL"], ["6", "MNO"],
+    ["7", "PQRS"], ["8", "TUV"], ["9", "WXYZ"],
+    ["*", ""], ["0", "+"], ["#", ""],
+  ];
+  const CALL_LABEL: Record<CallState, string> = {
+    calling: "Calling…",
+    ringing: "Ringing…",
+    incoming: "Incoming call",
+    active: "Connected",
+    held: "On hold",
+    ended: "Ended",
+  };
+  const REG_LABEL: Record<RegState, string> = {
+    unregistered: "Add account",
+    registering: "Connecting",
+    registered: "Online",
+    failed: "Failed",
+  };
+
+  let tab = $state<Tab>("keypad");
+  let number = $state("");
+  let lastDialed = $state("");
+  let reg = $state<RegState>("unregistered");
+  let account = $state("");
+  let accountLabel = $state("");
+  // The saved account as the core returns it; the password field stays empty.
+  let savedAccount = $state<AccountConfig | null>(null);
+  let settings = $state<Settings | null>(null);
+  let showSettings = $state(false);
+  let showMenu = $state(false);
+  let muted = $state(false);
+  let call = $state<{ id: number; state: CallState; remote: string } | null>(null);
+  let activeSince = $state<number | null>(null);
+  let now = $state(Date.now());
+  let logs = $state<LogEntry[]>([]);
+  let dnd = $state(false);
+  let autoAnswer = $state(false);
+  let error = $state("");
+  let showAccount = $state(false);
+
+  const regLabel = $derived(
+    !sip.inTauri ? "Preview" : reg === "registered" ? accountLabel || account.split("@")[0] : REG_LABEL[reg],
+  );
+  const elapsed = $derived.by(() => {
+    if (activeSince === null) return "";
+    const s = Math.max(0, Math.floor((now - activeSince) / 1000));
+    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  });
+
+  $effect(() => {
+    if (activeSince === null) return;
+    const timer = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+
+  function handleEvent(e: SipEvent) {
+    if (e.type === "registration") {
+      reg = e.state;
+      account = e.account;
+      if (e.reason) error = e.reason;
+      return;
+    }
+    if (e.state === "ended") {
+      if (call?.id === e.id) {
+        call = null;
+        activeSince = null;
+        if (muted) toggleMute();
+      }
+      return;
+    }
+    if (e.state === "incoming" && call?.id !== e.id) {
+      logs.unshift({ remote: e.remote, direction: "in", at: new Date() });
+    }
+    if (e.state === "active" && activeSince === null) {
+      activeSince = now = Date.now();
+    }
+    call = { id: e.id, state: e.state, remote: e.remote };
+    tab = "keypad";
+  }
+
+  onMount(() => {
+    if (!sip.inTauri) return;
+    const unlisten = sip.onEvent(handleEvent);
+    // Register the saved account only once events can be received.
+    unlisten.then(() => run(restore));
+    return () => {
+      unlisten.then((stop) => stop());
+    };
+  });
+
+  async function restore() {
+    settings = await sip.settingsGet();
+    const saved = await sip.accountGet();
+    if (saved) await register({ ...saved, password: "" });
+  }
+
+  /** An empty password tells the core to use the one it has stored. */
+  async function register(config: AccountConfig) {
+    savedAccount = { ...config, password: "" };
+    accountLabel = config.displayName.trim() || config.username.trim();
+    await sip.register(config);
+  }
+
+  async function run(action: () => Promise<unknown>) {
+    error = "";
+    try {
+      await action();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  /** Keeps only characters a phone keypad can dial. */
+  const dialable = (text: string) => text.replace(/[^0-9*#+]/g, "");
+
+  function onNumberInput(e: Event & { currentTarget: HTMLInputElement }) {
+    number = dialable(e.currentTarget.value);
+    // Write back even when `number` is unchanged, to drop the rejected character.
+    e.currentTarget.value = number;
+  }
+
+  /** Lets the keyboard and number pad drive the dialer without focusing the field. */
+  function onKeydown(e: KeyboardEvent) {
+    if (e.ctrlKey && !e.altKey && sip.inTauri) {
+      const key = e.key.toLowerCase();
+      if (key === "p") {
+        e.preventDefault();
+        showSettings = !!settings;
+      } else if (key === "q") {
+        e.preventDefault();
+        sip.exitApp();
+      }
+      return;
+    }
+    if (e.key === "Escape") showMenu = false;
+    if (showAccount || showSettings || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
+    const typing = e.target instanceof HTMLInputElement;
+    if (e.key === "Enter") {
+      // Also stops Enter from re-clicking whichever keypad button has focus.
+      e.preventDefault();
+      if (!call) dial();
+      else if (call.state === "incoming") run(() => sip.answer(call!.id));
+    } else if (typing) {
+      return;
+    } else if (dialable(e.key) === e.key && e.key.length === 1) {
+      press(e.key);
+    } else if (e.key === "Backspace" && !call) {
+      number = number.slice(0, -1);
+    }
+  }
+
+  function press(key: string) {
+    if (call) run(() => sip.sendDtmf(call!.id, key));
+    else number += key;
+  }
+
+  function dial(target = number.trim()) {
+    if (!target) return;
+    run(async () => {
+      await sip.makeCall(target);
+      lastDialed = target;
+      logs.unshift({ remote: target, direction: "out", at: new Date() });
+      number = "";
+    });
+  }
+
+  function saveAccount(config: AccountConfig) {
+    showAccount = false;
+    run(() => register(config));
+  }
+
+  function removeAccount() {
+    showAccount = false;
+    savedAccount = null;
+    run(() => sip.accountRemove());
+  }
+
+  function saveSettings(next: Settings) {
+    showSettings = false;
+    settings = next;
+    run(() => sip.settingsSet(next));
+  }
+
+  function toggleAlwaysOnTop() {
+    if (settings) saveSettings({ ...settings, alwaysOnTop: !settings.alwaysOnTop });
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    run(() => sip.setMute(muted));
+  }
+
+  function menu(action: () => void) {
+    showMenu = false;
+    action();
+  }
+
+  function toggleDnd() {
+    dnd = !dnd;
+    run(() => sip.setDnd(dnd));
+  }
+
+  function toggleAutoAnswer() {
+    autoAnswer = !autoAnswer;
+    run(() => sip.setAutoAnswer(autoAnswer));
+  }
+</script>
+
+<svelte:window onkeydown={onKeydown} />
+
+<main>
+  <header>
+    <img src="/brand/mark.png" alt="" width="26" height="26" />
+    <span class="name">Talk SIP</span>
+    <span class="product">LITE</span>
+    <button class="account" onclick={() => (showAccount = true)} title={account || "Account settings"}>
+      <span class="dot {reg}"></span>{regLabel}
+    </button>
+    <button class="more" title="Menu" aria-expanded={showMenu} onclick={() => (showMenu = !showMenu)}>
+      <EllipsisVertical size={16} />
+    </button>
+    {#if showMenu}
+      <button class="scrim" aria-label="Close menu" onclick={() => (showMenu = false)}></button>
+      <div class="menu" role="menu">
+        <button role="menuitem" onclick={() => menu(() => (showAccount = true))}>
+          {savedAccount ? "Edit account" : "Add account"}
+        </button>
+        <button role="menuitem" disabled={!settings} onclick={() => menu(() => (showSettings = true))}>
+          Settings <kbd>Ctrl+P</kbd>
+        </button>
+        <button role="menuitemcheckbox" aria-checked={!!settings?.alwaysOnTop} disabled={!settings} onclick={() => menu(toggleAlwaysOnTop)}>
+          Always on top <kbd>{settings?.alwaysOnTop ? "On" : "Off"}</kbd>
+        </button>
+        <hr />
+        <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(() => sip.exitApp())}>
+          Exit <kbd>Ctrl+Q</kbd>
+        </button>
+      </div>
+    {/if}
+  </header>
+
+  {#if tab === "keypad"}
+    <section class="keypad">
+      <div class="display">
+        {#if call}
+          <div class="remote">{call.remote}</div>
+          <div class="state {call.state}">
+            {CALL_LABEL[call.state]}{#if elapsed}<span class="timer">{elapsed}</span>{/if}
+          </div>
+        {:else}
+          <input
+            value={number}
+            oninput={onNumberInput}
+            inputmode="tel"
+            placeholder="Enter number"
+            aria-label="Number to dial"
+            spellcheck="false"
+          />
+          <div class="state" class:error={!!error}>{error || (dnd ? "Do Not Disturb is on" : " ")}</div>
+        {/if}
+      </div>
+
+      <div class="pad">
+        {#each KEYS as [digit, letters]}
+          <button class="key" onclick={() => press(digit)}>
+            <span class="digit">{digit}</span>
+            <span class="letters">{letters}</span>
+          </button>
+        {/each}
+      </div>
+
+      <div class="actions">
+        {#if call}
+          {#if call.state === "incoming"}
+            <button class="round danger" title="Decline" onclick={() => run(() => sip.hangup(call!.id))}>
+              <PhoneOff size={18} />
+            </button>
+            <button class="main" onclick={() => run(() => sip.answer(call!.id))}>
+              <Phone size={18} /> Answer
+            </button>
+            <span class="round spacer"></span>
+          {:else}
+            <button
+              class="round"
+              class:on={call.state === "held"}
+              title={call.state === "held" ? "Resume" : "Hold"}
+              disabled={call.state !== "active" && call.state !== "held"}
+              onclick={() => run(() => sip.setHold(call!.id, call!.state === "active"))}
+            >
+              {#if call.state === "held"}<Play size={18} />{:else}<Pause size={18} />{/if}
+            </button>
+            <button class="main danger" onclick={() => run(() => sip.hangup(call!.id))}>
+              <PhoneOff size={18} /> End
+            </button>
+            <button
+              class="round"
+              class:on={muted}
+              title={muted ? "Unmute" : "Mute"}
+              disabled={call.state !== "active" && call.state !== "held"}
+              onclick={toggleMute}
+            >
+              {#if muted}<MicOff size={18} />{:else}<Mic size={18} />{/if}
+            </button>
+          {/if}
+        {:else}
+          <button class="round" title="Redial" disabled={!lastDialed} onclick={() => dial(lastDialed)}>
+            <RotateCcw size={18} />
+          </button>
+          <button class="main" disabled={!number.trim()} onclick={() => dial()}>
+            <Phone size={18} /> Call
+          </button>
+          <button class="round" title="Delete" disabled={!number} onclick={() => (number = number.slice(0, -1))}>
+            <Delete size={18} />
+          </button>
+        {/if}
+      </div>
+
+      <div class="chips">
+        <button class:on={dnd} title="Do Not Disturb" onclick={toggleDnd}>DND</button>
+        <button class:on={autoAnswer} title="Auto Answer" onclick={toggleAutoAnswer}>Auto</button>
+        <button disabled title="Conference: not implemented yet">Conf</button>
+        <button disabled title="Recording: not implemented yet">Rec</button>
+      </div>
+    </section>
+  {:else if tab === "recents"}
+    <section class="list">
+      {#each logs as entry}
+        <button class="item" onclick={() => dial(entry.remote)} disabled={!!call} title="Call back">
+          <span class="badge" class:in={entry.direction === "in"}>
+            {#if entry.direction === "out"}<PhoneOutgoing size={14} />{:else}<PhoneIncoming size={14} />{/if}
+          </span>
+          <span class="who">{entry.remote}</span>
+          <time>{entry.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+        </button>
+      {:else}
+        <div class="empty"><Clock size={26} /><p>No calls yet this session</p></div>
+      {/each}
+    </section>
+  {:else}
+    <section class="list">
+      <div class="empty"><Users size={26} /><p>Contacts are not implemented yet</p></div>
+    </section>
+  {/if}
+
+  <nav>
+    {#each TABS as t}
+      <button class:selected={tab === t.id} onclick={() => (tab = t.id)}>
+        <t.icon size={17} />
+        {t.label}
+      </button>
+    {/each}
+  </nav>
+</main>
+
+{#if showAccount}
+  <AccountDialog
+    initial={savedAccount}
+    onsave={saveAccount}
+    onremove={removeAccount}
+    onclose={() => (showAccount = false)}
+  />
+{/if}
+{#if showSettings && settings}
+  <SettingsDialog initial={settings} onsave={saveSettings} onclose={() => (showSettings = false)} />
+{/if}
+
+<style>
+  main {
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  header {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 6px 6px 14px;
+  }
+  .more {
+    flex: none;
+    width: 26px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: var(--muted);
+    background: none;
+    border: none;
+    border-radius: 8px;
+  }
+  .more:hover {
+    color: var(--text);
+    background: var(--key-press);
+  }
+  .scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 4;
+    background: none;
+    border: none;
+    cursor: default;
+  }
+  .menu {
+    position: absolute;
+    top: 42px;
+    right: 8px;
+    z-index: 5;
+    min-width: 188px;
+    padding: 5px;
+    display: grid;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 10px 28px -8px rgb(0 0 0 / 0.35);
+  }
+  .menu button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-weight: 500;
+    text-align: left;
+    background: none;
+    border: none;
+    border-radius: 8px;
+  }
+  .menu button:hover:not(:disabled) {
+    background: var(--key-press);
+  }
+  .menu kbd {
+    font: inherit;
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .menu hr {
+    width: 100%;
+    margin: 4px 0;
+    border: none;
+    border-top: 1px solid var(--border);
+  }
+  header img {
+    display: block;
+    margin-right: 1px;
+  }
+  .name {
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+  }
+  .product {
+    padding: 1px 5px;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+    border-radius: 4px;
+  }
+  .account {
+    max-width: 118px;
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px 5px 8px;
+    overflow: hidden;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    box-shadow: var(--shadow);
+  }
+  .dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .dot.registered {
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .dot.registering {
+    background: var(--warn);
+  }
+  .dot.failed {
+    background: var(--danger);
+  }
+
+  section {
+    flex: 1;
+    min-height: 0;
+  }
+  .keypad {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 0 14px 10px;
+  }
+
+  .display {
+    height: 74px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    text-align: center;
+  }
+  .display input,
+  .remote {
+    width: 100%;
+    padding: 0;
+    overflow: hidden;
+    font-size: 27px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    text-align: center;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background: none;
+    border: none;
+    outline: none;
+    user-select: text;
+  }
+  .display input::placeholder {
+    font-size: 17px;
+    font-weight: 500;
+    color: var(--muted);
+    opacity: 0.7;
+  }
+  .state {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .state.active,
+  .state.incoming {
+    color: var(--accent);
+  }
+  .state.held {
+    color: var(--warn);
+  }
+  .state.error {
+    color: var(--danger);
+  }
+  .timer {
+    margin-left: 6px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+
+  .pad {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 7px;
+  }
+  .key {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    background: var(--key);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    transition:
+      background 0.08s,
+      transform 0.08s;
+  }
+  .key:hover {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  }
+  .key:active {
+    background: var(--key-press);
+    transform: scale(0.97);
+  }
+  .digit {
+    font-size: 21px;
+    font-weight: 600;
+    line-height: 1.1;
+  }
+  .letters {
+    height: 11px;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: var(--muted);
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .round {
+    flex: none;
+    width: 46px;
+    height: 46px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: var(--text);
+    background: var(--key);
+    border: 1px solid var(--border);
+    border-radius: 50%;
+  }
+  .round.spacer {
+    visibility: hidden;
+  }
+  .round.on {
+    color: var(--warn);
+    border-color: var(--warn);
+  }
+  .round.danger {
+    color: #fff;
+    background: var(--danger);
+    border-color: var(--danger);
+  }
+  .main {
+    flex: 1;
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #fff;
+    background: var(--brand-gradient);
+    border: none;
+    border-radius: 999px;
+    box-shadow: 0 6px 16px -6px rgb(0 155 99 / 0.6);
+  }
+  .main.danger {
+    background: var(--danger);
+    box-shadow: 0 6px 16px -6px rgb(229 72 77 / 0.6);
+  }
+  .main:disabled {
+    box-shadow: none;
+  }
+  .main:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .chips {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .chips button {
+    height: 26px;
+    padding: 0;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+  }
+  .chips button.on {
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+    border-color: transparent;
+  }
+
+  .list {
+    padding: 4px 8px;
+    overflow-y: auto;
+  }
+  .item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 6px;
+    text-align: left;
+    background: none;
+    border: none;
+    border-radius: 10px;
+  }
+  .item:hover:not(:disabled) {
+    background: var(--surface);
+  }
+  .badge {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+    background: var(--key-press);
+    border-radius: 50%;
+  }
+  .badge.in {
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+  }
+  .who {
+    flex: 1;
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .item time {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .empty {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--muted);
+  }
+  .empty p {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  nav {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 4px 8px 6px;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+  }
+  nav button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 5px 0 3px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--muted);
+    background: none;
+    border: none;
+    border-radius: 10px;
+  }
+  nav button.selected {
+    color: var(--accent);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    .product,
+    .chips button.on,
+    .badge.in {
+      color: var(--accent);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .key,
+    .main {
+      transition: none;
+      transform: none;
+    }
+  }
+</style>

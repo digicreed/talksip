@@ -1,0 +1,63 @@
+// Typed bridge to the Rust SIP core (src-tauri/src/commands.rs).
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type Transport = "udp" | "tcp" | "tls";
+export type MediaEncryption = "disabled" | "optional" | "mandatory";
+export type RegState = "unregistered" | "registering" | "registered" | "failed";
+export type CallState = "calling" | "ringing" | "incoming" | "active" | "held" | "ended";
+
+export interface AccountConfig {
+  displayName: string;
+  username: string;
+  domain: string;
+  password: string;
+  transport: Transport;
+  mediaEncryption: MediaEncryption;
+}
+
+export type SipEvent =
+  | { type: "registration"; state: RegState; account: string; reason: string | null }
+  | { type: "call"; id: number; state: CallState; remote: string };
+
+/** False when the UI is opened in a plain browser instead of the Tauri window. */
+export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export const onEvent = (handler: (event: SipEvent) => void): Promise<UnlistenFn> =>
+  listen<SipEvent>("sip-event", (e) => handler(e.payload));
+
+export const register = (account: AccountConfig) => invoke<void>("sip_register", { account });
+export const unregister = () => invoke<void>("sip_unregister");
+export const makeCall = (target: string) => invoke<number>("sip_make_call", { target });
+export const answer = (id: number) => invoke<void>("sip_answer", { id });
+export const hangup = (id: number) => invoke<void>("sip_hangup", { id });
+export const setHold = (id: number, hold: boolean) => invoke<void>("sip_set_hold", { id, hold });
+export const sendDtmf = (id: number, digits: string) => invoke<void>("sip_send_dtmf", { id, digits });
+export const setDnd = (enabled: boolean) => invoke<void>("set_dnd", { enabled });
+export const setAutoAnswer = (enabled: boolean) => invoke<void>("set_auto_answer", { enabled });
+
+export interface AudioDevice {
+  name: string;
+  input: boolean;
+  output: boolean;
+}
+
+export interface Settings {
+  /** Device names; null is the system default. */
+  micDevice: string | null;
+  speakerDevice: string | null;
+  /** 1 is unchanged; the sliders offer 0 to 2. */
+  micVolume: number;
+  speakerVolume: number;
+  alwaysOnTop: boolean;
+  runAtStartup: boolean;
+}
+
+/** The saved account. The core never returns the password. */
+export const accountGet = () => invoke<Omit<AccountConfig, "password"> | null>("account_get");
+export const accountRemove = () => invoke<void>("account_remove");
+export const setMute = (muted: boolean) => invoke<void>("set_mute", { muted });
+export const audioDevices = () => invoke<AudioDevice[]>("audio_devices");
+export const settingsGet = () => invoke<Settings>("settings_get");
+export const settingsSet = (settings: Settings) => invoke<void>("settings_set", { settings });
+export const exitApp = () => invoke<void>("exit_app");

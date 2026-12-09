@@ -1,0 +1,165 @@
+//! Tauri commands: the only surface the UI uses to drive the core.
+
+use std::sync::MutexGuard;
+use std::sync::atomic::Ordering;
+
+use tauri::{AppHandle, State, WebviewWindow};
+use tauri_plugin_autostart::ManagerExt;
+
+use crate::sip::{AccountConfig, AudioDevice, CallId, SipEngine, SipResult};
+use crate::state::AppState;
+use crate::storage::{self, ACCOUNT_FILE, SETTINGS_FILE, Settings};
+
+fn engine<'a>(state: &'a State<'_, AppState>) -> SipResult<MutexGuard<'a, Box<dyn SipEngine>>> {
+    state
+        .engine
+        .lock()
+        .map_err(|_| "SIP engine is unavailable".to_string())
+}
+
+/// Pushes devices and levels from `settings` into the engine.
+pub fn apply_audio(engine: &mut dyn SipEngine, settings: &Settings, muted: bool) -> SipResult<()> {
+    let mic = if muted { 0.0 } else { settings.mic_volume };
+    engine.set_levels(mic, settings.speaker_volume);
+    engine.set_audio_devices(
+        settings.mic_device.as_deref(),
+        settings.speaker_device.as_deref(),
+    )
+}
+
+/// The saved account, without its password.
+#[tauri::command]
+pub fn account_get(app: AppHandle) -> Option<AccountConfig> {
+    storage::load(&app, ACCOUNT_FILE)
+}
+
+/// Saves the account and registers it. An empty password means "use the one
+/// already in the credential store".
+#[tauri::command]
+pub fn sip_register(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut account: AccountConfig,
+) -> SipResult<()> {
+    let aor = account.aor();
+    if let Some(previous) = storage::load::<AccountConfig>(&app, ACCOUNT_FILE)
+        && previous.aor() != aor
+    {
+        storage::delete_password(&previous.aor())?;
+    }
+    if account.password.is_empty() {
+        account.password = storage::load_password(&aor)?.ok_or("Enter the account password")?;
+    } else {
+        storage::store_password(&aor, &account.password)?;
+    }
+    storage::save(&app, ACCOUNT_FILE, &account)?;
+    engine(&state)?.register(account)
+}
+
+#[tauri::command]
+pub fn sip_unregister(state: State<'_, AppState>) -> SipResult<()> {
+    engine(&state)?.unregister()
+}
+
+/// Unregisters and forgets the saved account and its password.
+#[tauri::command]
+pub fn account_remove(app: AppHandle, state: State<'_, AppState>) -> SipResult<()> {
+    engine(&state)?.unregister()?;
+    if let Some(account) = storage::load::<AccountConfig>(&app, ACCOUNT_FILE) {
+        storage::delete_password(&account.aor())?;
+    }
+    storage::remove(&app, ACCOUNT_FILE)
+}
+
+#[tauri::command]
+pub fn sip_make_call(state: State<'_, AppState>, target: String) -> SipResult<CallId> {
+    engine(&state)?.make_call(target.trim())
+}
+
+#[tauri::command]
+pub fn sip_answer(state: State<'_, AppState>, id: CallId) -> SipResult<()> {
+    engine(&state)?.answer(id)
+}
+
+#[tauri::command]
+pub fn sip_hangup(state: State<'_, AppState>, id: CallId) -> SipResult<()> {
+    engine(&state)?.hangup(id)
+}
+
+#[tauri::command]
+pub fn sip_set_hold(state: State<'_, AppState>, id: CallId, hold: bool) -> SipResult<()> {
+    engine(&state)?.set_hold(id, hold)
+}
+
+#[tauri::command]
+pub fn sip_send_dtmf(state: State<'_, AppState>, id: CallId, digits: String) -> SipResult<()> {
+    engine(&state)?.send_dtmf(id, &digits)
+}
+
+#[tauri::command]
+pub fn set_dnd(state: State<'_, AppState>, enabled: bool) -> SipResult<()> {
+    engine(&state)?.set_dnd(enabled);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_auto_answer(state: State<'_, AppState>, enabled: bool) -> SipResult<()> {
+    engine(&state)?.set_auto_answer(enabled);
+    Ok(())
+}
+
+/// Silences the microphone without touching the saved volume.
+#[tauri::command]
+pub fn set_mute(state: State<'_, AppState>, muted: bool) -> SipResult<()> {
+    state.muted.store(muted, Ordering::Relaxed);
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    let mic = if muted { 0.0 } else { settings.mic_volume };
+    engine(&state)?.set_levels(mic, settings.speaker_volume);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn audio_devices(state: State<'_, AppState>) -> SipResult<Vec<AudioDevice>> {
+    Ok(engine(&state)?.audio_devices())
+}
+
+#[tauri::command]
+pub fn settings_get(app: AppHandle, state: State<'_, AppState>) -> SipResult<Settings> {
+    let mut settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    settings.run_at_startup = app.autolaunch().is_enabled().unwrap_or(false);
+    Ok(settings)
+}
+
+/// Saves the settings and applies them immediately.
+#[tauri::command]
+pub fn settings_set(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> SipResult<()> {
+    storage::save(&app, SETTINGS_FILE, &settings)?;
+    *state.settings.lock().map_err(|e| e.to_string())? = settings.clone();
+
+    window
+        .set_always_on_top(settings.always_on_top)
+        .map_err(|e| e.to_string())?;
+
+    let autolaunch = app.autolaunch();
+    if autolaunch.is_enabled().unwrap_or(false) != settings.run_at_startup {
+        let result = if settings.run_at_startup {
+            autolaunch.enable()
+        } else {
+            autolaunch.disable()
+        };
+        result.map_err(|e| format!("Could not change the startup setting: {e}"))?;
+    }
+
+    let muted = state.muted.load(Ordering::Relaxed);
+    apply_audio(engine(&state)?.as_mut(), &settings, muted)
+}
+
+#[tauri::command]
+pub fn exit_app(app: AppHandle) {
+    app.exit(0);
+}

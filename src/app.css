@@ -1,0 +1,168 @@
+/* Talkloop brand tokens (colours and typeface taken from talkloop.ai). */
+:root {
+  --bg: #f7f8f7;
+  --surface: #ffffff;
+  --key: #ffffff;
+  --key-press: #eef1ef;
+  --border: #e4e8e5;
+  --text: #111412;
+  --muted: #6f7773;
+  --accent: #00b574;
+  --accent-deep: #007a4e;
+  --accent-soft: rgb(0 181 116 / 0.12);
+  --danger: #e5484d;
+  --warn: #e0a100;
+  --brand-gradient: linear-gradient(135deg, #00b574 0%, #009b63 45%, #007a4e 100%);
+  --shadow: 0 1px 2px rgb(17 20 18 / 0.05);
+
+  font-family: "Plus Jakarta Sans Variable", "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b0b0b;
+    --surface: #141615;
+    --key: #191c1a;
+    --key-press: #232725;
+    --border: #262a28;
+    --text: #f2f4f3;
+    --muted: #8c9590;
+    --accent-soft: rgb(0 181 116 / 0.18);
+    --shadow: none;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Bottom sheets (account, settings). */
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: flex-end;
+  background: rgb(0 0 0 / 0.45);
+  animation: sheet-fade 0.15s ease-out;
+}
+.sheet {
+  width: 100%;
+  max-height: 100%;
+  padding: 14px 16px;
+  display: grid;
+  gap: 8px;
+  overflow-y: auto;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  border-radius: 18px 18px 0 0;
+  animation: sheet-rise 0.2s ease-out;
+}
+.sheet h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+.sheet p {
+  margin: 2px 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sheet label {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.sheet input:not([type="range"], [type="checkbox"]),
+.sheet select {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  user-select: text;
+}
+.sheet input:not([type="range"], [type="checkbox"]):focus,
+.sheet select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.sheet input[type="range"],
+.sheet input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+.sheet .actions {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 8px;
+  margin-top: 6px;
+}
+.sheet .actions button {
+  height: 38px;
+  font-size: 13px;
+  font-weight: 700;
+  border-radius: 999px;
+}
+.sheet .ghost {
+  background: none;
+  border: 1px solid var(--border);
+}
+.sheet .primary {
+  color: #fff;
+  background: var(--brand-gradient);
+  border: none;
+}
+@keyframes sheet-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes sheet-rise {
+  from {
+    transform: translateY(24px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .backdrop,
+  .sheet {
+    animation: none;
+  }
+}
