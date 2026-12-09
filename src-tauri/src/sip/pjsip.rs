@@ -18,6 +18,7 @@ struct TsEvent {
     state: c_int,
     call_id: c_int,
     code: c_int,
+    account: c_int,
     remote: [c_char; 256],
     reason: [c_char; 128],
     text: [c_char; 1024],
@@ -38,7 +39,9 @@ unsafe extern "C" {
     fn ts_shutdown();
     #[cfg(test)]
     fn ts_local_port() -> c_int;
+    fn ts_set_default(slot: c_int) -> c_int;
     fn ts_register(
+        slot: c_int,
         id: *const c_char,
         reg_uri: *const c_char,
         username: *const c_char,
@@ -47,7 +50,7 @@ unsafe extern "C" {
         ice: c_int,
     ) -> c_int;
     fn ts_has_tls() -> c_int;
-    fn ts_unregister() -> c_int;
+    fn ts_unregister(slot: c_int) -> c_int;
     fn ts_make_call(uri: *const c_char, call_id: *mut c_int) -> c_int;
     fn ts_answer(call_id: c_int) -> c_int;
     fn ts_hangup(call_id: c_int) -> c_int;
@@ -85,9 +88,21 @@ unsafe extern "C" {
     fn ts_strerror(status: c_int, buf: *mut c_char, len: c_int);
 }
 
-/// Address of record of the account being registered. Read by the event
+/// Mirrors `TS_MAX_ACCOUNTS` in `talksip_pj.h`.
+const MAX_ACCOUNTS: usize = 4;
+
+/// Address of record of the account in each shim slot. Read by the event
 /// callback, which runs on pjsip threads and must not touch the engine lock.
-static CURRENT_AOR: Mutex<String> = Mutex::new(String::new());
+static SLOT_AORS: Mutex<[String; MAX_ACCOUNTS]> =
+    Mutex::new([const { String::new() }; MAX_ACCOUNTS]);
+
+fn slot_aor(slot: c_int) -> Option<String> {
+    let slots = SLOT_AORS.lock().ok()?;
+    slots
+        .get(usize::try_from(slot).ok()?)
+        .filter(|aor| !aor.is_empty())
+        .cloned()
+}
 
 fn check(status: c_int) -> SipResult<()> {
     if status == 0 {
@@ -144,10 +159,9 @@ extern "C" fn on_event(event: *const TsEvent, user: *mut c_void) {
             2 => RegState::Failed,
             _ => RegState::Unregistered,
         };
-        let account = CURRENT_AOR.lock().map(|a| a.clone()).unwrap_or_default();
         sink(SipEvent::Registration {
             state,
-            account,
+            account: slot_aor(event.account).unwrap_or_default(),
             reason: reason.map(|r| format!("{r} ({})", event.code)),
         });
         return;
@@ -165,6 +179,7 @@ extern "C" fn on_event(event: *const TsEvent, user: *mut c_void) {
     match event.kind {
         TS_EVENT_VOICEMAIL => {
             return sink(SipEvent::Voicemail {
+                account: slot_aor(event.account).unwrap_or_default(),
                 waiting: event.state == 1,
                 new: event.code.max(0) as u32,
             });
@@ -210,10 +225,12 @@ extern "C" fn on_event(event: *const TsEvent, user: *mut c_void) {
         id: event.call_id as CallId,
         state,
         remote: remote_label(&field(&event.remote)),
+        account: slot_aor(event.account),
     });
 }
 
 struct Account {
+    aor: String,
     domain: String,
     /// `;transport=tcp` or `;transport=tls`, empty for UDP.
     uri_param: &'static str,
@@ -221,7 +238,10 @@ struct Account {
 
 pub struct PjsipEngine {
     sink: EventSink,
-    account: Option<Account>,
+    /// Registered accounts, by shim slot.
+    accounts: [Option<Account>; MAX_ACCOUNTS],
+    /// Slot whose account places outgoing calls.
+    default: Option<usize>,
     /// Set when running on the silent test device, which must stay selected.
     null_audio: bool,
     ice: bool,
@@ -249,7 +269,8 @@ impl PjsipEngine {
         .map_err(|e| format!("Could not start the SIP engine: {e}"))?;
         let mut engine = Self {
             sink,
-            account: None,
+            accounts: [const { None }; MAX_ACCOUNTS],
+            default: None,
             null_audio,
             ice: false,
         };
@@ -279,6 +300,24 @@ impl PjsipEngine {
         unsafe { ts_local_port() as u16 }
     }
 
+    fn slot_of(&self, aor: &str) -> Option<usize> {
+        self.accounts
+            .iter()
+            .position(|a| a.as_ref().is_some_and(|a| a.aor == aor))
+    }
+
+    /// Drops a slot's account; the first one left becomes the default,
+    /// matching what the shim does.
+    fn forget(&mut self, slot: usize) {
+        self.accounts[slot] = None;
+        if let Ok(mut slots) = SLOT_AORS.lock() {
+            slots[slot].clear();
+        }
+        if self.default == Some(slot) {
+            self.default = self.accounts.iter().position(Option::is_some);
+        }
+    }
+
     fn call_uri(&self, target: &str) -> SipResult<String> {
         let target: String = target.split_whitespace().collect();
         if target.is_empty() {
@@ -290,7 +329,10 @@ impl PjsipEngine {
         if target.contains('@') {
             return Ok(format!("sip:{target}"));
         }
-        let account = self.account.as_ref().ok_or("No account registered")?;
+        let account = self
+            .default
+            .and_then(|slot| self.accounts[slot].as_ref())
+            .ok_or("No account registered")?;
         Ok(format!(
             "sip:{target}@{}{}",
             account.domain, account.uri_param
@@ -334,8 +376,14 @@ impl SipEngine for PjsipEngine {
             c_string(&account.password)?,
         );
 
-        if let Ok(mut current) = CURRENT_AOR.lock() {
-            current.clone_from(&aor);
+        // Reuse the slot of the same address, so saving an account again
+        // re-registers it instead of adding a second copy.
+        let slot = self
+            .slot_of(&aor)
+            .or_else(|| self.accounts.iter().position(Option::is_none))
+            .ok_or(format!("Talk SIP supports up to {MAX_ACCOUNTS} accounts"))?;
+        if let Ok(mut slots) = SLOT_AORS.lock() {
+            slots[slot].clone_from(&aor);
         }
         (self.sink)(SipEvent::Registration {
             state: RegState::Registering,
@@ -347,6 +395,7 @@ impl SipEngine for PjsipEngine {
         // duration of the call; the shim copies them.
         let result = check(unsafe {
             ts_register(
+                slot as c_int,
                 id.as_ptr(),
                 reg_uri.as_ptr(),
                 user.as_ptr(),
@@ -357,16 +406,20 @@ impl SipEngine for PjsipEngine {
         });
         match &result {
             Ok(()) => {
-                self.account = Some(Account {
+                self.accounts[slot] = Some(Account {
+                    aor: aor.clone(),
                     domain: domain.to_string(),
                     uri_param,
                 });
+                if self.default.is_none() {
+                    self.default = Some(slot);
+                }
             }
             Err(reason) => {
-                self.account = None;
+                self.forget(slot);
                 (self.sink)(SipEvent::Registration {
                     state: RegState::Failed,
-                    account: aor,
+                    account: account.aor(),
                     reason: Some(reason.clone()),
                 });
             }
@@ -374,19 +427,30 @@ impl SipEngine for PjsipEngine {
         result
     }
 
-    fn unregister(&mut self) -> SipResult<()> {
-        if self.account.take().is_none() {
+    fn unregister(&mut self, account: &str) -> SipResult<()> {
+        let Some(slot) = self.slot_of(account) else {
             return Ok(());
-        }
-        // SAFETY: no arguments.
-        let result = check(unsafe { ts_unregister() });
+        };
+        self.forget(slot);
+        // SAFETY: the slot index is within the shim's range.
+        let result = check(unsafe { ts_unregister(slot as c_int) });
         // pjsua does not report the unregistration of a deleted account.
         (self.sink)(SipEvent::Registration {
             state: RegState::Unregistered,
-            account: CURRENT_AOR.lock().map(|a| a.clone()).unwrap_or_default(),
+            account: account.to_string(),
             reason: None,
         });
         result
+    }
+
+    fn set_default_account(&mut self, account: &str) -> SipResult<()> {
+        let slot = self
+            .slot_of(account)
+            .ok_or("That account is not registered")?;
+        // SAFETY: the slot index is within the shim's range.
+        check(unsafe { ts_set_default(slot as c_int) })?;
+        self.default = Some(slot);
+        Ok(())
     }
 
     fn make_call(&mut self, target: &str) -> SipResult<CallId> {
@@ -599,7 +663,9 @@ impl SipEngine for PjsipEngine {
     }
 
     fn shutdown(&mut self) {
-        self.account = None;
+        for slot in 0..MAX_ACCOUNTS {
+            self.forget(slot);
+        }
         // SAFETY: safe to call more than once; a no-op when not running.
         unsafe { ts_shutdown() }
     }
@@ -645,7 +711,7 @@ mod tests {
                         .map(str::to_string)
                 };
                 let authorized =
-                    header("authorization").is_some_and(|h| h.contains("username=\"1001\""));
+                    header("authorization").is_some_and(|h| h.contains("username=\"100"));
                 let mut response = String::from(if authorized {
                     "SIP/2.0 200 OK\r\n"
                 } else {
@@ -897,10 +963,63 @@ mod tests {
             .expect("call starts");
         wait(Some(rejected), CallState::Ended);
 
+        // A second account registers next to the first and can take over
+        // outgoing calls. DND is still on, so the call it places is refused.
+        let first = format!("1001@127.0.0.1:{registrar_port}");
+        let second = format!("1002@127.0.0.1:{registrar_port}");
+        engine
+            .register(AccountConfig {
+                display_name: String::new(),
+                username: "1002".into(),
+                domain: format!("127.0.0.1:{registrar_port}"),
+                password: "secret".into(),
+                transport: Transport::Udp,
+                media_encryption: MediaEncryption::Disabled,
+            })
+            .expect("register a second account");
+        loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for the second registration");
+            if let SipEvent::Registration { state, account, .. } = event
+                && state != RegState::Registering
+            {
+                assert_eq!(
+                    (state, account.as_str()),
+                    (RegState::Registered, second.as_str())
+                );
+                break;
+            }
+        }
+        engine
+            .set_default_account(&second)
+            .expect("second account becomes the default");
+        let from_second = engine
+            .make_call(&format!("sip:127.0.0.1:{port}"))
+            .expect("call from the second account");
+        loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for the call");
+            if let SipEvent::Call { id, account, .. } = event
+                && id == from_second
+            {
+                assert_eq!(account.as_deref(), Some(second.as_str()));
+                break;
+            }
+        }
+        wait(Some(from_second), CallState::Ended);
+        engine.unregister(&second).expect("unregister the second");
+        wait_reg(RegState::Unregistered);
+        assert!(engine.set_default_account(&second).is_err());
+        engine
+            .set_default_account(&first)
+            .expect("first account is still registered");
+
         engine.set_ringtone(None).expect("ringtone cleared");
         let _ = std::fs::remove_file(&ringtone);
 
-        engine.unregister().expect("unregister");
+        engine.unregister(&first).expect("unregister");
         wait_reg(RegState::Unregistered);
 
         // Optional: register over TLS against scripts/fake-tls-registrar.py.
@@ -931,7 +1050,9 @@ mod tests {
                 }
             } else {
                 wait_reg(RegState::Registered);
-                engine.unregister().expect("unregister");
+                engine
+                    .unregister(&format!("1001@127.0.0.1:{tls_port}"))
+                    .expect("unregister");
                 wait_reg(RegState::Unregistered);
             }
         }

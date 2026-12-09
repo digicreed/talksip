@@ -11,9 +11,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::sip::SipResult;
+use crate::sip::{AccountConfig, SipResult};
 
-pub const ACCOUNT_FILE: &str = "account.json";
+/// The single account of earlier versions; read once, then replaced.
+const LEGACY_ACCOUNT_FILE: &str = "account.json";
+pub const ACCOUNTS_FILE: &str = "accounts.json";
+/// Matches the number of account slots in the engine.
+pub const MAX_ACCOUNTS: usize = 4;
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const CALL_LOG_FILE: &str = "call-log.json";
 pub const CONTACTS_FILE: &str = "contacts.json";
@@ -139,6 +143,18 @@ pub fn remove(app: &AppHandle, name: &str) -> SipResult<()> {
 
 fn credential(aor: &str) -> SipResult<keyring::Entry> {
     keyring::Entry::new(CREDENTIAL_SERVICE, aor).map_err(|e| e.to_string())
+}
+
+/// The saved accounts. The first one places outgoing calls.
+pub fn load_accounts(app: &AppHandle) -> Vec<AccountConfig> {
+    load(app, ACCOUNTS_FILE)
+        .or_else(|| load::<AccountConfig>(app, LEGACY_ACCOUNT_FILE).map(|account| vec![account]))
+        .unwrap_or_default()
+}
+
+pub fn save_accounts(app: &AppHandle, accounts: &[AccountConfig]) -> SipResult<()> {
+    save(app, ACCOUNTS_FILE, &accounts)?;
+    remove(app, LEGACY_ACCOUNT_FILE)
 }
 
 pub fn store_password(aor: &str, password: &str) -> SipResult<()> {

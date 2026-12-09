@@ -19,7 +19,10 @@ static volatile int g_auto_answer;
 static volatile int g_single_call = 1;
 static pjsua_transport_id g_udp = PJSUA_INVALID_ID;
 static pjsua_acc_id g_local_acc = PJSUA_INVALID_ID;
-static pjsua_acc_id g_acc = PJSUA_INVALID_ID;
+static pjsua_acc_id g_accs[TS_MAX_ACCOUNTS] = {PJSUA_INVALID_ID, PJSUA_INVALID_ID,
+                                               PJSUA_INVALID_ID, PJSUA_INVALID_ID};
+/* Slot used for outgoing calls and messages, -1 when no account exists. */
+static int g_default = -1;
 
 /* Locally generated tones, mixed into the sound device while a call rings. */
 typedef struct ts_tone {
@@ -148,6 +151,36 @@ static void ring_stop(void)
     }
 }
 
+static int slot_of(pjsua_acc_id acc_id)
+{
+    int i;
+
+    if (acc_id == PJSUA_INVALID_ID)
+        return -1;
+    for (i = 0; i < TS_MAX_ACCOUNTS; ++i) {
+        if (g_accs[i] == acc_id)
+            return i;
+    }
+    return -1;
+}
+
+static void forget_accounts(void)
+{
+    int i;
+
+    for (i = 0; i < TS_MAX_ACCOUNTS; ++i)
+        g_accs[i] = PJSUA_INVALID_ID;
+    g_default = -1;
+}
+
+/* The account outgoing requests are sent from. */
+static pjsua_acc_id outgoing_acc(void)
+{
+    if (g_default >= 0 && g_accs[g_default] != PJSUA_INVALID_ID)
+        return g_accs[g_default];
+    return g_local_acc;
+}
+
 static void emit_call(pjsua_call_id call_id, int state, const pjsua_call_info *ci)
 {
     ts_event ev;
@@ -158,6 +191,7 @@ static void emit_call(pjsua_call_id call_id, int state, const pjsua_call_info *c
     ev.kind = TS_EVENT_CALL;
     ev.state = state;
     ev.call_id = call_id;
+    ev.account = slot_of(ci->acc_id);
     copy_pj_str(ev.remote, sizeof(ev.remote), &ci->remote_info);
     if (state == TS_CALL_ENDED) {
         ev.code = ci->last_status;
@@ -400,7 +434,7 @@ static void on_mwi_info(pjsua_acc_id acc_id, pjsua_mwi_info *info)
     ts_event ev;
     int len;
 
-    if (!g_cb || acc_id != g_acc || !info->rdata || !info->rdata->msg_info.msg)
+    if (!g_cb || slot_of(acc_id) < 0 || !info->rdata || !info->rdata->msg_info.msg)
         return;
     b = info->rdata->msg_info.msg->body;
     if (!b || !b->data || b->len == 0)
@@ -411,6 +445,7 @@ static void on_mwi_info(pjsua_acc_id acc_id, pjsua_mwi_info *info)
 
     pj_bzero(&ev, sizeof(ev));
     ev.kind = TS_EVENT_VOICEMAIL;
+    ev.account = slot_of(acc_id);
     value = body_field(body, "Messages-Waiting");
     ev.state = value && pj_ansi_strnicmp(value, "yes", 3) == 0;
     /* "Voice-Message: new/old" */
@@ -486,13 +521,14 @@ static void on_reg_state2(pjsua_acc_id acc_id, pjsua_reg_info *info)
     ts_event ev;
 
     PJ_UNUSED_ARG(info);
-    if (!g_cb || acc_id != g_acc)
+    if (!g_cb || slot_of(acc_id) < 0)
         return;
     if (pjsua_acc_get_info(acc_id, &ai) != PJ_SUCCESS)
         return;
 
     pj_bzero(&ev, sizeof(ev));
     ev.kind = TS_EVENT_REGISTRATION;
+    ev.account = slot_of(acc_id);
     ev.code = ai.status;
     if (ai.status / 100 == 2) {
         ev.state = ai.expires > 0 ? TS_REG_REGISTERED : TS_REG_UNREGISTERED;
@@ -607,7 +643,8 @@ on_error:
         g_pool = NULL;
     }
     pjsua_destroy();
-    g_udp = g_local_acc = g_acc = PJSUA_INVALID_ID;
+    g_udp = g_local_acc = PJSUA_INVALID_ID;
+    forget_accounts();
     g_cb = NULL;
     return status;
 }
@@ -635,7 +672,8 @@ void ts_shutdown(void)
     pjsua_destroy();
     g_running = PJ_FALSE;
     g_has_tls = PJ_FALSE;
-    g_udp = g_local_acc = g_acc = PJSUA_INVALID_ID;
+    g_udp = g_local_acc = PJSUA_INVALID_ID;
+    forget_accounts();
 }
 
 int ts_local_port(void)
@@ -655,18 +693,21 @@ int ts_has_tls(void)
     return g_running && g_has_tls;
 }
 
-int ts_register(const char *id, const char *reg_uri, const char *username,
-                const char *password, int srtp, int ice)
+int ts_register(int slot, const char *id, const char *reg_uri,
+                const char *username, const char *password, int srtp, int ice)
 {
     pjsua_acc_config acc;
+    pj_status_t status;
 
     if (!g_running)
         return PJ_EINVALIDOP;
+    if (slot < 0 || slot >= TS_MAX_ACCOUNTS)
+        return PJ_EINVAL;
     ensure_thread();
 
-    if (g_acc != PJSUA_INVALID_ID) {
-        pjsua_acc_del(g_acc);
-        g_acc = PJSUA_INVALID_ID;
+    if (g_accs[slot] != PJSUA_INVALID_ID) {
+        pjsua_acc_del(g_accs[slot]);
+        g_accs[slot] = PJSUA_INVALID_ID;
     }
 
     /* pjsua_acc_add() copies every string, so the borrowed pointers are fine. */
@@ -692,21 +733,54 @@ int ts_register(const char *id, const char *reg_uri, const char *username,
     acc.ice_cfg_use = PJSUA_ICE_CONFIG_USE_CUSTOM;
     acc.ice_cfg.enable_ice = ice ? PJ_TRUE : PJ_FALSE;
 
-    return pjsua_acc_add(&acc, PJ_TRUE, &g_acc);
+    /* The slot is filled before registration starts, so its first event
+     * already finds it. Never let pjsua pick this account as its default:
+     * the choice stays with ts_set_default(). */
+    status = pjsua_acc_add(&acc, PJ_FALSE, &g_accs[slot]);
+    if (status != PJ_SUCCESS) {
+        g_accs[slot] = PJSUA_INVALID_ID;
+        return status;
+    }
+    if (g_default < 0 || g_accs[g_default] == PJSUA_INVALID_ID)
+        g_default = slot;
+    pjsua_acc_set_default(outgoing_acc());
+    return PJ_SUCCESS;
 }
 
-int ts_unregister(void)
+int ts_unregister(int slot)
 {
     pj_status_t status = PJ_SUCCESS;
+    int i;
 
     if (!g_running)
         return PJ_EINVALIDOP;
+    if (slot < 0 || slot >= TS_MAX_ACCOUNTS)
+        return PJ_EINVAL;
     ensure_thread();
-    if (g_acc != PJSUA_INVALID_ID) {
-        status = pjsua_acc_del(g_acc);
-        g_acc = PJSUA_INVALID_ID;
+    if (g_accs[slot] != PJSUA_INVALID_ID) {
+        status = pjsua_acc_del(g_accs[slot]);
+        g_accs[slot] = PJSUA_INVALID_ID;
     }
+    if (g_default == slot) {
+        g_default = -1;
+        for (i = 0; i < TS_MAX_ACCOUNTS && g_default < 0; ++i) {
+            if (g_accs[i] != PJSUA_INVALID_ID)
+                g_default = i;
+        }
+    }
+    pjsua_acc_set_default(outgoing_acc());
     return status;
+}
+
+int ts_set_default(int slot)
+{
+    if (!g_running)
+        return PJ_EINVALIDOP;
+    if (slot < 0 || slot >= TS_MAX_ACCOUNTS || g_accs[slot] == PJSUA_INVALID_ID)
+        return PJ_EINVAL;
+    ensure_thread();
+    g_default = slot;
+    return pjsua_acc_set_default(g_accs[slot]);
 }
 
 int ts_make_call(const char *uri, int *call_id)
@@ -726,8 +800,7 @@ int ts_make_call(const char *uri, int *call_id)
     /* A second call: park whoever we are talking to. */
     hold_others(PJSUA_INVALID_ID);
 
-    status = pjsua_call_make_call(g_acc != PJSUA_INVALID_ID ? g_acc : g_local_acc,
-                                  &dst, NULL, NULL, NULL, &id);
+    status = pjsua_call_make_call(outgoing_acc(), &dst, NULL, NULL, NULL, &id);
     if (status == PJ_SUCCESS && call_id)
         *call_id = id;
     return status;
@@ -878,8 +951,7 @@ int ts_send_message(const char *uri, const char *text)
     ensure_thread();
     if (pjsua_verify_sip_url(uri) != PJ_SUCCESS)
         return PJSIP_EINVALIDURI;
-    return pjsua_im_send(g_acc != PJSUA_INVALID_ID ? g_acc : g_local_acc, &to,
-                         NULL, &content, NULL, NULL);
+    return pjsua_im_send(outgoing_acc(), &to, NULL, &content, NULL, NULL);
 }
 
 void ts_buddies_clear(void)

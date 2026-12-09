@@ -49,7 +49,10 @@ impl CallTracker {
     }
 
     fn on_event_at(&mut self, event: &SipEvent, now: Instant) -> Option<CallRecord> {
-        let SipEvent::Call { id, state, remote } = event else {
+        let SipEvent::Call {
+            id, state, remote, ..
+        } = event
+        else {
             return None;
         };
         match state {
@@ -108,6 +111,7 @@ mod tests {
             id,
             state,
             remote: "100".into(),
+            account: None,
         }
     }
 

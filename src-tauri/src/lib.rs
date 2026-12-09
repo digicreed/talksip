@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, UserAttentionType, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 use history::{CallRecord, CallTracker, MAX_RECORDS};
@@ -49,6 +49,30 @@ fn log_call(app: &AppHandle, record: CallRecord) {
         eprintln!("could not save the call log: {e}");
     }
     let _ = app.emit(CALL_LOGGED_EVENT, record);
+}
+
+/// Puts the dialer in front of everything for an incoming call. Windows may
+/// refuse to hand focus to a background app, so the window is also pinned
+/// on top while it rings and the taskbar button flashes.
+fn alert_incoming(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_focus();
+        let _ = window.request_user_attention(Some(UserAttentionType::Critical));
+    }
+}
+
+/// Undoes the pinning of [`alert_incoming`] once the call is answered or over.
+fn settle_window(app: &AppHandle) {
+    let (Some(window), Some(state)) = (app.get_webview_window("main"), app.try_state::<AppState>())
+    else {
+        return;
+    };
+    let pinned = state.settings.lock().is_ok_and(|s| s.always_on_top);
+    let _ = window.set_always_on_top(pinned);
+    let _ = window.request_user_attention(None);
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -122,13 +146,14 @@ pub fn run() {
                 if let Some(record) = finished {
                     log_call(&handle, record);
                 }
-                // Bring the dialer forward so an incoming call can be answered.
-                if let SipEvent::Call {
-                    state: CallState::Incoming,
-                    ..
-                } = event
-                {
-                    show_main_window(&handle);
+                // Bring the dialer forward so an incoming call can be answered,
+                // even when the window was closed to the tray.
+                if let SipEvent::Call { state, .. } = &event {
+                    if matches!(state, CallState::Incoming) {
+                        alert_incoming(&handle);
+                    } else {
+                        settle_window(&handle);
+                    }
                 }
                 let _ = handle.emit(SIP_EVENT, event);
             });
@@ -167,7 +192,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::account_get,
+            commands::accounts_get,
+            commands::account_set_default,
             commands::account_remove,
             commands::sip_register,
             commands::sip_unregister,

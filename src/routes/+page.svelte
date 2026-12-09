@@ -38,6 +38,7 @@
   import ContactDialog from "$lib/ContactDialog.svelte";
   import Chats from "$lib/Chats.svelte";
   import AccountDialog from "$lib/AccountDialog.svelte";
+  import AccountsDialog from "$lib/AccountsDialog.svelte";
   import SettingsDialog from "$lib/SettingsDialog.svelte";
 
   type Tab = "keypad" | "recents" | "contacts" | "chats";
@@ -72,16 +73,20 @@
   let tab = $state<Tab>("keypad");
   let number = $state("");
   let lastDialed = $state("");
-  let reg = $state<RegState>("unregistered");
-  let account = $state("");
-  let accountLabel = $state("");
-  // The saved account as the core returns it; the password field stays empty.
-  let savedAccount = $state<AccountConfig | null>(null);
+  // Saved accounts as the core returns them (no passwords). The first one
+  // places outgoing calls; all of them receive.
+  let accounts = $state<AccountConfig[]>([]);
+  let regs = $state<Record<string, { state: RegState; reason: string | null }>>({});
+  const primary = $derived<AccountConfig | null>(accounts[0] ?? null);
+  const account = $derived(primary ? sip.aorOf(primary) : "");
+  const reg = $derived<RegState>(regs[account]?.state ?? "unregistered");
+  const labelOf = (a: AccountConfig) => a.displayName.trim() || a.username.trim();
+  const accountLabel = $derived(primary ? labelOf(primary) : "");
   let settings = $state<Settings | null>(null);
   let showSettings = $state(false);
   let showMenu = $state(false);
   let muted = $state(false);
-  type Call = { id: number; state: CallState; remote: string; since: number | null };
+  type Call = { id: number; state: CallState; remote: string; since: number | null; account: string | null };
   // At most two calls: the one in front, and one parked or merged with it.
   let calls = $state<Call[]>([]);
   /** The call the buttons act on: the one not on hold, if there is one. */
@@ -95,7 +100,8 @@
   let unread = $state<Record<string, number>>({});
   let chatPeer = $state<string | null>(null);
   const unreadTotal = $derived(Object.values(unread).reduce((sum, n) => sum + n, 0));
-  let voicemail = $state<{ waiting: boolean; new: number } | null>(null);
+  // Voicemail status per account.
+  let voicemail = $state<Record<string, { waiting: boolean; new: number }>>({});
   // Online status per contact number, when the server reports it.
   let presence = $state<Record<string, { state: PresenceState; note: string | null }>>({});
   let notice = $state("");
@@ -113,11 +119,20 @@
   let dnd = $state(false);
   let autoAnswer = $state(false);
   let error = $state("");
-  let showAccount = $state(false);
+  let showAccounts = $state(false);
+  /** The account being edited, null for a new one, undefined when closed. */
+  let editingAccount = $state<AccountConfig | null | undefined>(undefined);
 
-  const voicemailLabel = $derived(
-    !voicemail?.waiting ? "" : voicemail.new > 0 ? `Voicemail: ${voicemail.new} new` : "New voicemail",
-  );
+  const voicemailLabel = $derived.by(() => {
+    const boxes = accounts.map((a) => voicemail[sip.aorOf(a)]).filter((v) => v?.waiting);
+    const fresh = boxes.reduce((sum, v) => sum + v.new, 0);
+    return !boxes.length ? "" : fresh > 0 ? `Voicemail: ${fresh} new` : "New voicemail";
+  });
+  /** Which line a call is on; only worth showing with several accounts. */
+  const lineOf = (c: Call) => {
+    const on = accounts.length > 1 ? accounts.find((a) => sip.aorOf(a) === c.account) : undefined;
+    return on ? labelOf(on) : "";
+  };
   const regLabel = $derived(
     !sip.inTauri ? "Preview" : reg === "registered" ? accountLabel || account.split("@")[0] : REG_LABEL[reg],
   );
@@ -184,12 +199,13 @@
 
   function handleEvent(e: SipEvent) {
     if (e.type === "registration") {
-      reg = e.state;
-      account = e.account;
+      regs[e.account] = { state: e.state, reason: e.reason };
       if (e.reason) {
+        const failed = accounts.find((a) => sip.aorOf(a) === e.account);
         // A refused certificate only surfaces as a generic transport failure.
-        const tlsHint = savedAccount?.transport === "tls" && settings?.verifyTls && e.reason.includes("(503)");
-        error = tlsHint ? "TLS certificate not trusted, or server unreachable" : e.reason;
+        const tlsHint = failed?.transport === "tls" && settings?.verifyTls && e.reason.includes("(503)");
+        const reason = tlsHint ? "TLS certificate not trusted, or server unreachable" : e.reason;
+        error = accounts.length > 1 && failed ? `${labelOf(failed)}: ${reason}` : reason;
       }
       return;
     }
@@ -198,7 +214,7 @@
       return;
     }
     if (e.type === "voicemail") {
-      voicemail = e;
+      voicemail[e.account] = { waiting: e.waiting, new: e.new };
       return;
     }
     if (e.type === "messagefailed") {
@@ -224,7 +240,7 @@
     }
     const since = known?.since ?? (e.state === "active" ? (now = Date.now()) : null);
     if (known) Object.assign(known, { state: e.state, remote: e.remote, since });
-    else calls.push({ id: e.id, state: e.state, remote: e.remote, since });
+    else calls.push({ id: e.id, state: e.state, remote: e.remote, since, account: e.account });
     tab = "keypad";
   }
 
@@ -251,8 +267,21 @@
     messages = await sip.messagesGet();
     const link = await sip.pendingDialTake();
     if (link) prefill(link);
-    const saved = await sip.accountGet();
-    if (saved) await register({ ...saved, password: "" });
+    accounts = (await sip.accountsGet()).map((a) => ({ ...a, password: "" }));
+    await registerAll();
+  }
+
+  /** Registers every saved account; one failing does not stop the others. */
+  async function registerAll() {
+    for (const saved of accounts) {
+      try {
+        // An empty password tells the core to use the one it has stored.
+        await sip.register(saved);
+      } catch (e) {
+        regs[sip.aorOf(saved)] = { state: "failed", reason: String(e) };
+        error = accounts.length > 1 ? `${labelOf(saved)}: ${e}` : String(e);
+      }
+    }
   }
 
   /** Puts a number from a phone link in the dialer; the user presses Call. */
@@ -275,19 +304,13 @@
       if (!summary) return;
       const parts = [`${summary.contacts} ${summary.contacts === 1 ? "contact" : "contacts"}`];
       if (summary.settings) parts.push("settings");
-      if (summary.account) parts.push("account");
-      // Pick everything up again, including registering an imported account.
+      if (summary.accounts) parts.push(`${summary.accounts} ${summary.accounts === 1 ? "account" : "accounts"}`);
+      // Pick everything up again, including registering imported accounts.
       await restore();
       notice = `Imported ${parts.join(", ")}`;
     });
   }
 
-  /** An empty password tells the core to use the one it has stored. */
-  async function register(config: AccountConfig) {
-    savedAccount = { ...config, password: "" };
-    accountLabel = config.displayName.trim() || config.username.trim();
-    await sip.register(config);
-  }
 
   async function run(action: () => Promise<unknown>) {
     error = "";
@@ -325,7 +348,7 @@
       showMenu = false;
       cancelEntry();
     }
-    if (showAccount || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (showAccounts || editingAccount !== undefined || showSettings || editingContact !== null || tab !== "keypad" || e.ctrlKey || e.altKey || e.metaKey) return;
     const typing = e.target instanceof HTMLInputElement;
     if (e.key === "Enter") {
       // Also stops Enter from re-clicking whichever keypad button has focus.
@@ -416,15 +439,38 @@
     });
   }
 
+  function openAccounts() {
+    if (accounts.length) showAccounts = true;
+    else editingAccount = null;
+  }
+
   function saveAccount(config: AccountConfig) {
-    showAccount = false;
-    run(() => register(config));
+    const replaces = editingAccount ? sip.aorOf(editingAccount) : null;
+    editingAccount = undefined;
+    run(async () => {
+      try {
+        await sip.register(config, replaces);
+      } finally {
+        // The core is the source of truth for what is saved and in which order.
+        accounts = (await sip.accountsGet()).map((a) => ({ ...a, password: "" }));
+      }
+    });
   }
 
   function removeAccount() {
-    showAccount = false;
-    savedAccount = null;
-    run(() => sip.accountRemove());
+    const removed = editingAccount;
+    editingAccount = undefined;
+    if (!removed) return;
+    run(async () => {
+      await sip.accountRemove(sip.aorOf(removed));
+      accounts = accounts.filter((a) => a !== removed);
+      if (!accounts.length) showAccounts = false;
+    });
+  }
+
+  function selectAccount(chosen: AccountConfig) {
+    accounts = [chosen, ...accounts.filter((a) => a !== chosen)];
+    run(() => sip.accountSetDefault(sip.aorOf(chosen)));
   }
 
   function saveSettings(next: Settings) {
@@ -434,7 +480,7 @@
     settings = next;
     run(async () => {
       await sip.settingsSet(next);
-      if (natChanged && savedAccount && !calls.length) await register(savedAccount);
+      if (natChanged && !calls.length) await registerAll();
     });
   }
 
@@ -488,7 +534,7 @@
     <img src="/brand/mark.png" alt="" width="26" height="26" />
     <span class="name">Talk SIP</span>
     <span class="product">LITE</span>
-    <button class="account" onclick={() => (showAccount = true)} title={account || "Account settings"}>
+    <button class="account" onclick={openAccounts} title={account || "Account settings"}>
       <span class="dot {reg}"></span>{regLabel}
     </button>
     <button class="more" title="Menu" aria-expanded={showMenu} onclick={() => (showMenu = !showMenu)}>
@@ -497,8 +543,8 @@
     {#if showMenu}
       <button class="scrim" aria-label="Close menu" onclick={() => (showMenu = false)}></button>
       <div class="menu" role="menu">
-        <button role="menuitem" onclick={() => menu(() => (showAccount = true))}>
-          {savedAccount ? "Edit account" : "Add account"}
+        <button role="menuitem" onclick={() => menu(openAccounts)}>
+          {accounts.length ? "Accounts" : "Add account"}
         </button>
         <button role="menuitem" disabled={!settings} onclick={() => menu(() => (showSettings = true))}>
           Settings <kbd>Ctrl+P</kbd>
@@ -527,12 +573,12 @@
             {nameFor(call.remote)}{#if conference && other}{" + "}{nameFor(other.remote)}{/if}
           </div>
           <div class="state {call.state}">
-            {conference ? "Conference" : CALL_LABEL[call.state]}{#if elapsed}<span class="timer">{elapsed}</span>{/if}
+            {conference ? "Conference" : CALL_LABEL[call.state]}{#if !conference && lineOf(call)}{" · "}{lineOf(call)}{/if}{#if elapsed}<span class="timer">{elapsed}</span>{/if}
             {#if recording}<span class="rec">REC</span>{/if}
           </div>
           {#if waiting}
             <div class="waiting">
-              <span>{nameFor(waiting.remote)} is calling</span>
+              <span>{nameFor(waiting.remote)} is calling{lineOf(waiting) ? ` · ${lineOf(waiting)}` : ""}</span>
               <button class="yes" title="Answer; the current call is put on hold" onclick={() => run(() => sip.answer(waiting!.id))}>Answer</button>
               <button class="no" onclick={() => run(() => sip.hangup(waiting!.id))}>Decline</button>
             </div>
@@ -732,12 +778,23 @@
   </nav>
 </main>
 
-{#if showAccount}
+{#if showAccounts && editingAccount === undefined}
+  <AccountsDialog
+    {accounts}
+    {regs}
+    max={sip.MAX_ACCOUNTS}
+    onselect={selectAccount}
+    onedit={(a) => (editingAccount = a)}
+    onadd={() => (editingAccount = null)}
+    onclose={() => (showAccounts = false)}
+  />
+{/if}
+{#if editingAccount !== undefined}
   <AccountDialog
-    initial={savedAccount}
+    initial={editingAccount}
     onsave={saveAccount}
     onremove={removeAccount}
-    onclose={() => (showAccount = false)}
+    onclose={() => (editingAccount = undefined)}
   />
 {/if}
 {#if editingContact !== null}

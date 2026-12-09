@@ -124,6 +124,8 @@ pub enum SipEvent {
         id: CallId,
         state: CallState,
         remote: String,
+        /// The account the call is on, when the engine knows.
+        account: Option<String>,
     },
     /// Online status of a watched contact.
     #[cfg_attr(
@@ -140,7 +142,11 @@ pub enum SipEvent {
         not(has_pjsip),
         allow(dead_code, reason = "the mock engine has no voicemail")
     )]
-    Voicemail { waiting: bool, new: u32 },
+    Voicemail {
+        account: String,
+        waiting: bool,
+        new: u32,
+    },
     /// A text message from `remote`. Turned into a saved chat message
     /// before it reaches the UI.
     #[cfg_attr(
@@ -169,8 +175,15 @@ pub enum SipEvent {
 const UNSUPPORTED: &str = "Not available in this build";
 
 pub trait SipEngine: Send {
+    /// Registers an account, replacing one with the same address. Several
+    /// accounts can be registered at once.
     fn register(&mut self, account: AccountConfig) -> SipResult<()>;
-    fn unregister(&mut self) -> SipResult<()>;
+    /// Unregisters the account with this address (`user@domain`).
+    fn unregister(&mut self, account: &str) -> SipResult<()>;
+    /// Chooses the account outgoing calls and messages are sent from.
+    fn set_default_account(&mut self, _account: &str) -> SipResult<()> {
+        Ok(())
+    }
     fn make_call(&mut self, target: &str) -> SipResult<CallId>;
     fn answer(&mut self, id: CallId) -> SipResult<()>;
     fn hangup(&mut self, id: CallId) -> SipResult<()>;

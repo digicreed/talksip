@@ -19,9 +19,9 @@ export interface AccountConfig {
 
 export type SipEvent =
   | { type: "registration"; state: RegState; account: string; reason: string | null }
-  | { type: "call"; id: number; state: CallState; remote: string }
+  | { type: "call"; id: number; state: CallState; remote: string; account: string | null }
   | { type: "transfer"; id: number; ok: boolean; reason: string | null }
-  | { type: "voicemail"; waiting: boolean; new: number }
+  | { type: "voicemail"; account: string; waiting: boolean; new: number }
   | { type: "presence"; remote: string; state: PresenceState; note: string | null }
   | { type: "messagefailed"; remote: string; reason: string };
 
@@ -31,8 +31,14 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 export const onEvent = (handler: (event: SipEvent) => void): Promise<UnlistenFn> =>
   listen<SipEvent>("sip-event", (e) => handler(e.payload));
 
-export const register = (account: AccountConfig) => invoke<void>("sip_register", { account });
-export const unregister = () => invoke<void>("sip_unregister");
+/** Address of record, as the core identifies an account: user@domain. */
+export const aorOf = (account: Pick<AccountConfig, "username" | "domain">) =>
+  `${account.username.trim()}@${account.domain.trim()}`;
+/** The core supports this many accounts at once. */
+export const MAX_ACCOUNTS = 4;
+/** Saves and registers an account. `replaces` is its address before editing, if any. */
+export const register = (account: AccountConfig, replaces: string | null = null) =>
+  invoke<void>("sip_register", { account, replaces });
 export const makeCall = (target: string) => invoke<number>("sip_make_call", { target });
 export const answer = (id: number) => invoke<void>("sip_answer", { id });
 export const hangup = (id: number) => invoke<void>("sip_hangup", { id });
@@ -74,7 +80,8 @@ export interface Settings {
 export interface ImportSummary {
   /** Contacts added or updated. */
   contacts: number;
-  account: boolean;
+  /** Accounts added or updated. */
+  accounts: number;
   settings: boolean;
 }
 
@@ -116,9 +123,11 @@ export interface Codec {
 /** Every codec in the order it is offered, disabled ones last. */
 export const codecs = () => invoke<Codec[]>("codecs");
 
-/** The saved account. The core never returns the password. */
-export const accountGet = () => invoke<Omit<AccountConfig, "password"> | null>("account_get");
-export const accountRemove = () => invoke<void>("account_remove");
+/** The saved accounts, the outgoing one first. The core never returns passwords. */
+export const accountsGet = () => invoke<Omit<AccountConfig, "password">[]>("accounts_get");
+export const accountRemove = (account: string) => invoke<void>("account_remove", { account });
+/** Chooses the account that places calls and sends messages. */
+export const accountSetDefault = (account: string) => invoke<void>("account_set_default", { account });
 export const setMute = (muted: boolean) => invoke<void>("set_mute", { muted });
 export const audioDevices = () => invoke<AudioDevice[]>("audio_devices");
 export const settingsGet = () => invoke<Settings>("settings_get");

@@ -12,8 +12,8 @@ use crate::links;
 use crate::sip::{AccountConfig, AudioDevice, CallId, Codec, SipEngine, SipResult};
 use crate::state::AppState;
 use crate::storage::{
-    self, ACCOUNT_FILE, CALL_LOG_FILE, CONTACTS_FILE, ChatMessage, Contact, MESSAGES_FILE,
-    SETTINGS_FILE, Settings,
+    self, CALL_LOG_FILE, CONTACTS_FILE, ChatMessage, Contact, MESSAGES_FILE, SETTINGS_FILE,
+    Settings,
 };
 use tauri_plugin_dialog::DialogExt;
 
@@ -43,53 +43,115 @@ pub fn apply_network(engine: &mut dyn SipEngine, settings: &Settings) -> SipResu
     engine.set_stun(&settings.stun_server)
 }
 
-/// The saved account, without its password.
+/// The saved accounts, without their passwords. The first one places
+/// outgoing calls.
 #[tauri::command]
-pub fn account_get(app: AppHandle) -> Option<AccountConfig> {
-    storage::load(&app, ACCOUNT_FILE)
+pub fn accounts_get(app: AppHandle) -> Vec<AccountConfig> {
+    storage::load_accounts(&app)
+}
+
+/// Makes the engine's outgoing account match the saved order. An account
+/// that could not be set up at all is simply skipped.
+fn sync_default(engine: &mut dyn SipEngine, accounts: &[AccountConfig]) {
+    for account in accounts {
+        if engine.set_default_account(&account.aor()).is_ok() {
+            break;
+        }
+    }
 }
 
 /// Saves the account and registers it. An empty password means "use the one
-/// already in the credential store".
+/// already in the credential store". `replaces` is the address the account
+/// had before it was edited, if any.
 #[tauri::command]
 pub fn sip_register(
     app: AppHandle,
     state: State<'_, AppState>,
     mut account: AccountConfig,
+    replaces: Option<String>,
 ) -> SipResult<()> {
     let aor = account.aor();
-    if let Some(previous) = storage::load::<AccountConfig>(&app, ACCOUNT_FILE)
-        && previous.aor() != aor
-    {
-        storage::delete_password(&previous.aor())?;
+    let mut accounts = storage::load_accounts(&app);
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    let mut engine = engine(&state)?;
+
+    // A changed address is a different account as far as the server goes.
+    let position = replaces
+        .as_deref()
+        .filter(|old| *old != aor)
+        .and_then(|old| accounts.iter().position(|a| a.aor() == old));
+    if let Some(index) = position {
+        let old = accounts.remove(index).aor();
+        engine.unregister(&old)?;
+        storage::delete_password(&old)?;
     }
+
     if account.password.is_empty() {
         account.password = storage::load_password(&aor)?.ok_or("Enter the account password")?;
     } else {
         storage::store_password(&aor, &account.password)?;
     }
-    storage::save(&app, ACCOUNT_FILE, &account)?;
-    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let mut engine = engine(&state)?;
+    match accounts.iter().position(|a| a.aor() == aor) {
+        Some(existing) => accounts[existing] = account.clone(),
+        None if accounts.len() >= storage::MAX_ACCOUNTS => {
+            return Err(format!(
+                "Talk SIP supports up to {} accounts",
+                storage::MAX_ACCOUNTS
+            ));
+        }
+        None => {
+            let index = position.unwrap_or(accounts.len()).min(accounts.len());
+            accounts.insert(index, account.clone());
+        }
+    }
+    storage::save_accounts(&app, &accounts)?;
+
     engine.register(account)?;
-    // Contacts are watched through the account, so start again with it.
+    sync_default(engine.as_mut(), &accounts);
+    // Contacts are watched through an account, so start again with it.
     sync_buddies(&app, engine.as_mut(), &settings);
     Ok(())
 }
 
 #[tauri::command]
-pub fn sip_unregister(state: State<'_, AppState>) -> SipResult<()> {
-    engine(&state)?.unregister()
+pub fn sip_unregister(state: State<'_, AppState>, account: String) -> SipResult<()> {
+    engine(&state)?.unregister(&account)
 }
 
-/// Unregisters and forgets the saved account and its password.
+/// Unregisters and forgets a saved account and its password.
 #[tauri::command]
-pub fn account_remove(app: AppHandle, state: State<'_, AppState>) -> SipResult<()> {
-    engine(&state)?.unregister()?;
-    if let Some(account) = storage::load::<AccountConfig>(&app, ACCOUNT_FILE) {
-        storage::delete_password(&account.aor())?;
-    }
-    storage::remove(&app, ACCOUNT_FILE)
+pub fn account_remove(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account: String,
+) -> SipResult<()> {
+    let mut engine = engine(&state)?;
+    engine.unregister(&account)?;
+    storage::delete_password(&account)?;
+    let mut accounts = storage::load_accounts(&app);
+    accounts.retain(|a| a.aor() != account);
+    storage::save_accounts(&app, &accounts)?;
+    sync_default(engine.as_mut(), &accounts);
+    Ok(())
+}
+
+/// Chooses the account that places outgoing calls and sends messages.
+#[tauri::command]
+pub fn account_set_default(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account: String,
+) -> SipResult<()> {
+    let mut accounts = storage::load_accounts(&app);
+    let index = accounts
+        .iter()
+        .position(|a| a.aor() == account)
+        .ok_or("That account is not saved")?;
+    let chosen = accounts.remove(index);
+    accounts.insert(0, chosen);
+    storage::save_accounts(&app, &accounts)?;
+    sync_default(engine(&state)?.as_mut(), &accounts);
+    Ok(())
 }
 
 #[tauri::command]
@@ -293,7 +355,7 @@ pub fn pending_dial_take(state: State<'_, AppState>) -> Option<String> {
     state.pending_dial.lock().ok()?.take()
 }
 
-/// Settings, contacts and the account (never its password) in one file.
+/// Settings, contacts and the accounts (never their passwords) in one file.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Backup {
@@ -301,8 +363,11 @@ struct Backup {
     version: u32,
     #[serde(default)]
     settings: Option<Settings>,
-    #[serde(default)]
+    /// Written by versions that had a single account.
+    #[serde(default, skip_serializing)]
     account: Option<AccountConfig>,
+    #[serde(default)]
+    accounts: Vec<AccountConfig>,
     #[serde(default)]
     contacts: Vec<Contact>,
 }
@@ -328,7 +393,8 @@ pub fn export_data(app: AppHandle, state: State<'_, AppState>) -> SipResult<Opti
         app: BACKUP_APP.into(),
         version: 1,
         settings: Some(state.settings.lock().map_err(|e| e.to_string())?.clone()),
-        account: storage::load(&app, ACCOUNT_FILE),
+        account: None,
+        accounts: storage::load_accounts(&app),
         contacts: storage::load(&app, CONTACTS_FILE).unwrap_or_default(),
     };
     let text = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
@@ -340,13 +406,15 @@ pub fn export_data(app: AppHandle, state: State<'_, AppState>) -> SipResult<Opti
 pub struct ImportSummary {
     /// Contacts added or updated.
     contacts: usize,
-    account: bool,
+    /// Accounts added or updated.
+    accounts: usize,
     settings: bool,
 }
 
-/// Reads a backup the user chooses. Contacts are merged by number; settings
-/// and the account are replaced. The password is not in the file, so an
-/// imported account still needs it typed once. `None` when cancelled.
+/// Reads a backup the user chooses. Contacts are merged by number and
+/// accounts by address; settings are replaced. Passwords are not in the
+/// file, so a newly imported account needs its password typed once. `None`
+/// when cancelled.
 #[tauri::command(async)]
 pub fn import_data(app: AppHandle, state: State<'_, AppState>) -> SipResult<Option<ImportSummary>> {
     let Some(file) = app
@@ -383,14 +451,18 @@ pub fn import_data(app: AppHandle, state: State<'_, AppState>) -> SipResult<Opti
     }
     storage::save(&app, CONTACTS_FILE, &contacts)?;
 
-    let account = backup.account.is_some();
-    if let Some(account) = backup.account {
-        if let Some(previous) = storage::load::<AccountConfig>(&app, ACCOUNT_FILE)
-            && previous.aor() != account.aor()
-        {
-            storage::delete_password(&previous.aor())?;
+    let mut accounts = storage::load_accounts(&app);
+    let mut imported_accounts = 0;
+    for incoming in backup.accounts.into_iter().chain(backup.account) {
+        match accounts.iter().position(|a| a.aor() == incoming.aor()) {
+            Some(existing) => accounts[existing] = incoming,
+            None if accounts.len() >= storage::MAX_ACCOUNTS => continue,
+            None => accounts.push(incoming),
         }
-        storage::save(&app, ACCOUNT_FILE, &account)?;
+        imported_accounts += 1;
+    }
+    if imported_accounts > 0 {
+        storage::save_accounts(&app, &accounts)?;
     }
 
     let settings = backup.settings.is_some();
@@ -403,7 +475,7 @@ pub fn import_data(app: AppHandle, state: State<'_, AppState>) -> SipResult<Opti
     }
     Ok(Some(ImportSummary {
         contacts: changed,
-        account,
+        accounts: imported_accounts,
         settings,
     }))
 }

@@ -43,6 +43,7 @@ typedef struct ts_event {
     int state;        /* TS_REG_* or TS_CALL_* */
     int call_id;      /* call events only */
     int code;         /* SIP status code, 0 if none */
+    int account;      /* account slot the event belongs to, -1 if none */
     char remote[256]; /* call events: remote party as sent by the peer */
     char reason[128]; /* failure or hangup reason, may be empty */
     char text[1024];  /* message events: the text, truncated if longer */
@@ -64,10 +65,14 @@ int ts_has_tls(void);
 /* SRTP modes for ts_register(). */
 enum { TS_SRTP_DISABLED = 0, TS_SRTP_OPTIONAL = 1, TS_SRTP_MANDATORY = 2 };
 
-/* Replaces any existing account. Result arrives as a registration event. */
-int ts_register(const char *id, const char *reg_uri, const char *username,
-                const char *password, int srtp, int ice);
-int ts_unregister(void);
+/* Accounts live in slots 0..TS_MAX_ACCOUNTS-1. Registering replaces
+ * whatever the slot held; the result arrives as a registration event. */
+#define TS_MAX_ACCOUNTS 4
+int ts_register(int slot, const char *id, const char *reg_uri,
+                const char *username, const char *password, int srtp, int ice);
+int ts_unregister(int slot);
+/* The account used for outgoing calls and messages. */
+int ts_set_default(int slot);
 
 int ts_make_call(const char *uri, int *call_id);
 int ts_answer(int call_id);

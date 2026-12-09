@@ -21,7 +21,7 @@ type Calls = Arc<Mutex<HashMap<CallId, Call>>>;
 
 pub struct MockEngine {
     sink: EventSink,
-    account: Option<String>,
+    accounts: Vec<String>,
     next_id: CallId,
     calls: Calls,
 }
@@ -30,7 +30,7 @@ impl MockEngine {
     pub fn new(sink: EventSink) -> Self {
         Self {
             sink,
-            account: None,
+            accounts: Vec::new(),
             next_id: 1,
             calls: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -62,6 +62,7 @@ fn advance(calls: &Calls, sink: &EventSink, id: CallId, from: CallState, to: Cal
         id,
         state: to,
         remote,
+        account: None,
     });
     true
 }
@@ -72,7 +73,9 @@ impl SipEngine for MockEngine {
             return Err("Username and domain are required".into());
         }
         let aor = account.aor();
-        self.account = Some(aor.clone());
+        if !self.accounts.contains(&aor) {
+            self.accounts.push(aor.clone());
+        }
         self.emit_registration(RegState::Registering, aor.clone());
 
         let sink = self.sink.clone();
@@ -87,15 +90,16 @@ impl SipEngine for MockEngine {
         Ok(())
     }
 
-    fn unregister(&mut self) -> SipResult<()> {
-        if let Some(aor) = self.account.take() {
+    fn unregister(&mut self, account: &str) -> SipResult<()> {
+        if let Some(index) = self.accounts.iter().position(|a| a == account) {
+            let aor = self.accounts.remove(index);
             self.emit_registration(RegState::Unregistered, aor);
         }
         Ok(())
     }
 
     fn make_call(&mut self, target: &str) -> SipResult<CallId> {
-        if self.account.is_none() {
+        if self.accounts.is_empty() {
             return Err("No account registered".into());
         }
         if target.is_empty() {
@@ -115,6 +119,7 @@ impl SipEngine for MockEngine {
             id,
             state: CallState::Calling,
             remote: target.to_string(),
+            account: None,
         });
 
         let calls = self.calls.clone();
@@ -152,6 +157,7 @@ impl SipEngine for MockEngine {
                     id,
                     state: CallState::Ended,
                     remote: call.remote,
+                    account: None,
                 });
                 Ok(())
             }

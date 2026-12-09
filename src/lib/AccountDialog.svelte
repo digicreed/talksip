@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { AccountConfig } from "$lib/sip";
+  import { aorOf, type AccountConfig } from "$lib/sip";
 
   let {
     initial,
@@ -26,6 +26,9 @@
     ...untrack(() => initial),
   });
 
+  // The stored password belongs to the address it was saved under.
+  const moved = $derived(!!initial && aorOf(initial) !== aorOf(account));
+
   function submit(e: SubmitEvent) {
     e.preventDefault();
     onsave({ ...account });
@@ -43,6 +46,9 @@
       {/if}
     </header>
 
+    {#if moved}
+      <p class="note">Changing the username or domain makes this a new account. Enter its password.</p>
+    {/if}
     <label>Username <input bind:value={account.username} required placeholder="1001" autocomplete="off" /></label>
     <label>Domain <input bind:value={account.domain} required placeholder="pbx.example.com" autocomplete="off" /></label>
     <label>
@@ -50,7 +56,8 @@
       <input
         type="password"
         bind:value={account.password}
-        placeholder={initial ? "Saved. Leave blank to keep it" : ""}
+        placeholder={initial && !moved ? "Saved. Leave blank to keep it" : ""}
+        required={!initial || moved}
         autocomplete="off"
       />
     </label>
@@ -95,6 +102,11 @@
     color: var(--danger);
     background: none;
     border: none;
+  }
+  .note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted);
   }
   .pair {
     display: grid;
