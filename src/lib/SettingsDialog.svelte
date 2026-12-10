@@ -23,6 +23,10 @@
   // Offered top to bottom; unticked ones are never used.
   let codecs = $state<Codec[]>([]);
   const verifyTlsAtStart = untrack(() => initial.verifyTls);
+  // The same wording as before on Windows; neutral on macOS and Linux.
+  const startupLabel = navigator.userAgent.includes("Windows")
+    ? "Start with Windows, in the tray"
+    : "Start when I sign in, in the tray";
 
   const CODEC_NAMES: Record<string, string> = {
     PCMU: "G.711 µ-law",
@@ -140,7 +144,7 @@
       <p>To start Talk SIP with Windows or open phone links with it, use Windows Settings → Apps (Startup, and Default apps).</p>
     {:else}
       <label class="check">
-        <input type="checkbox" bind:checked={settings.runAtStartup} /> Start with Windows, in the tray
+        <input type="checkbox" bind:checked={settings.runAtStartup} /> {startupLabel}
       </label>
 
       <label class="check">

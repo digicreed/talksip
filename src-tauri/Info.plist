@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the macOS app bundle's Info.plist by Tauri. -->
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Talk SIP uses the microphone so the other person can hear you during calls.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Talk SIP connects to phone systems and phones on your local network to place and receive calls.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>us.talkloop.talksip.links</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>tel</string>
+        <string>callto</string>
+        <string>sip</string>
+        <string>sips</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

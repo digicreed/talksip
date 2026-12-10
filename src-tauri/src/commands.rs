@@ -356,6 +356,7 @@ pub fn settings_set(
 /// The number from a phone link the app was started with, once.
 #[tauri::command]
 pub fn pending_dial_take(state: State<'_, AppState>) -> Option<String> {
+    state.ui_ready.store(true, Ordering::Relaxed);
     state.pending_dial.lock().ok()?.take()
 }
 

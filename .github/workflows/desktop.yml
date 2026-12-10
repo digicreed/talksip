@@ -1,0 +1,261 @@
+name: Linux and macOS build
+
+# Builds, tests and packages Talk SIP for Linux and macOS on GitHub-hosted
+# machines, then starts each package once to see that it opens. The Windows
+# installer has its own workflow (release.yml).
+#
+# Nothing here holds the update signing key: packages are signed for
+# auto-update afterwards, on the maintainer's PC (see docs/RELEASING.md).
+# macOS code signing and notarization run only when the Apple secrets
+# exist (see docs/MACOS_SIGNING.md); without them the app is ad-hoc signed.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: desktop
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          # To build: the web view and tray (Tauri), sound, TLS and unique
+          # ids (PJSIP), the password store (D-Bus).
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config file libfuse2 \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
+            libasound2-dev libgnutls28-dev uuid-dev libdbus-1-dev
+          # For the smoke test: a display, a session bus and a screenshot tool.
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-x11 xdotool imagemagick
+
+      # PJSIP and Opus are pinned in the script; rebuilt only when it changes.
+      - name: Restore PJSIP
+        id: pjsip
+        uses: actions/cache@v4
+        with:
+          # PJSIP's link list points into the Opus install as well.
+          path: |
+            third_party/pjsip-install
+            third_party/opus-install
+          key: pjsip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-pjsip.sh') }}
+      - name: Build PJSIP
+        if: steps.pjsip.outputs.cache-hit != 'true'
+        run: scripts/build-pjsip.sh
+
+      - run: npm ci
+      - run: npm run build
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: src-tauri
+      # With PJSIP present this registers with a local test server and
+      # places a real call to itself.
+      - run: cargo test
+        working-directory: src-tauri
+
+      - name: Build packages
+        run: |
+          test -f third_party/pjsip-install/lib/pkgconfig/libpjproject.pc || { echo 'PJSIP is missing; refusing to package the mock engine'; exit 1; }
+          config="$RUNNER_TEMP/release.conf.json"
+          echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$config"
+          npm run tauri build -- --config "$config"
+          version=$(node -p "require('./package.json').version")
+          mkdir -p out
+          cp src-tauri/target/release/bundle/deb/*.deb "out/TalkSIP_${version}_amd64.deb"
+          cp src-tauri/target/release/bundle/appimage/*.AppImage "out/TalkSIP_${version}_amd64.AppImage"
+          chmod +x out/*.AppImage
+          (cd out && sha256sum *) | sed 's/^/SHA-256 /' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: out/*
+          if-no-files-found: error
+
+      - name: Check the installed package
+        run: |
+          sudo apt-get install -y ./out/*.deb
+          echo "Libraries the program loads:"
+          objdump -p /usr/bin/talksip | grep NEEDED
+          if objdump -p /usr/bin/talksip | grep -Ei 'NEEDED.*lib(ssl|crypto)'; then
+            echo 'The program links OpenSSL'; exit 1
+          fi
+          echo "Menu entry that takes phone links:"
+          grep -l 'x-scheme-handler/tel' /usr/share/applications/*.desktop
+
+      - name: Smoke test (.deb)
+        env:
+          # No graphics card here.
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1024x768x24" dbus-run-session -- \
+            scripts/smoke-test.sh /usr/bin/talksip smoke/linux-deb.png
+
+      - name: Smoke test (AppImage)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          # No FUSE in this environment; the AppImage unpacks itself instead.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1024x768x24" dbus-run-session -- \
+            scripts/smoke-test.sh "$(ls "$PWD"/out/*.AppImage)" smoke/linux-appimage.png
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-smoke-test
+          path: smoke/
+          if-no-files-found: warn
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: aarch64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      # The oldest macOS the app runs on; matches tauri.macos.conf.json and
+      # scripts/build-pjsip.sh.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: desktop
+
+      - name: Restore PJSIP
+        id: pjsip
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/pjsip-install
+            third_party/opus-install
+          key: pjsip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-pjsip.sh') }}
+      - name: Build PJSIP
+        if: steps.pjsip.outputs.cache-hit != 'true'
+        run: scripts/build-pjsip.sh
+
+      - run: npm ci
+      - run: npm run build
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: src-tauri
+      - run: cargo test
+        working-directory: src-tauri
+
+      # With the Apple secrets, Tauri signs the app with the Developer ID
+      # certificate and has Apple notarize it. Without them the app gets an
+      # ad-hoc signature: it runs, but macOS asks the user to approve it.
+      - name: Build app and disk image
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          test -f third_party/pjsip-install/lib/pkgconfig/libpjproject.pc || { echo 'PJSIP is missing; refusing to package the mock engine'; exit 1; }
+          config="$RUNNER_TEMP/release.conf.json"
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$config"
+            signing="Developer ID"
+          else
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+            echo '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}' > "$config"
+            signing="ad-hoc (no Apple certificate configured)"
+          fi
+          if [ "$signing" = "Developer ID" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            signing="$signing, notarized"
+          else
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          npm run tauri build -- --config "$config"
+
+          version=$(node -p "require('./package.json').version")
+          bundle=src-tauri/target/release/bundle
+          mkdir -p out
+          cp "$bundle"/dmg/*.dmg "out/TalkSIP_${version}_${{ matrix.arch }}.dmg"
+          # What the auto-updater downloads: the app alone, compressed.
+          COPYFILE_DISABLE=1 tar -czf "out/TalkSIP_${version}_${{ matrix.arch }}.app.tar.gz" -C "$bundle/macos" "Talk SIP.app"
+          echo "Code signing: $signing" | tee -a "$GITHUB_STEP_SUMMARY"
+          (cd out && shasum -a 256 *) | sed 's/^/SHA-256 /' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+      # Opens the disk image the way a user would and checks what is inside.
+      - name: Check the app
+        run: |
+          # The "Y" answers a licence prompt, should the image ever carry one.
+          echo Y | PAGER=cat hdiutil attach out/*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg"
+          mkdir -p "$RUNNER_TEMP/installed"
+          cp -R "$RUNNER_TEMP/dmg/Talk SIP.app" "$RUNNER_TEMP/installed/"
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          app="$RUNNER_TEMP/installed/Talk SIP.app"
+          plist="$app/Contents/Info.plist"
+          echo "Microphone prompt: $(plutil -extract NSMicrophoneUsageDescription raw "$plist")"
+          echo "Link types: $(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes json -o - "$plist")"
+          echo "Oldest macOS: $(plutil -extract LSMinimumSystemVersion raw "$plist")"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -d --entitlements - "$app" 2>/dev/null | grep -q audio-input || { echo 'The microphone entitlement is missing'; exit 1; }
+          echo "Libraries the program loads:"
+          otool -L "$app/Contents/MacOS/talksip"
+          if otool -L "$app/Contents/MacOS/talksip" | grep -Ei 'lib(ssl|crypto)'; then
+            echo 'The program links OpenSSL'; exit 1
+          fi
+          lipo -archs "$app/Contents/MacOS/talksip"
+
+      - name: Smoke test
+        run: scripts/smoke-test.sh "$RUNNER_TEMP/installed/Talk SIP.app/Contents/MacOS/talksip" smoke/macos-${{ matrix.arch }}.png
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-smoke-test
+          path: smoke/
+          if-no-files-found: warn

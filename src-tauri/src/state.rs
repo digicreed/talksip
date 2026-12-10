@@ -11,6 +11,9 @@ pub struct AppState {
     /// Number from a `tel:` or `sip:` link the app was started with, until
     /// the UI collects it.
     pub pending_dial: Mutex<Option<String>>,
+    /// Set once the UI has collected `pending_dial`: from then on it is
+    /// listening, and later links are sent to it as events.
+    pub ui_ready: AtomicBool,
 }
 
 impl AppState {
@@ -20,6 +23,7 @@ impl AppState {
             settings: Mutex::new(settings),
             muted: AtomicBool::new(false),
             pending_dial: Mutex::new(None),
+            ui_ready: AtomicBool::new(false),
         }
     }
 }
