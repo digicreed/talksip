@@ -110,6 +110,8 @@ export interface NetStatus {
 /** Checks the internet and each account's server once. */
 export const netProbe = () => invoke<NetStatus>("net_probe");
 
+/** True for the Microsoft Store build, where Windows handles updates, startup and links. */
+export const isStoreApp = () => invoke<boolean>("is_store_app");
 export const appVersion = () => invoke<string>("app_version");
 /** The newer version on offer, or null when up to date. */
 export const updateCheck = () => invoke<UpdateInfo | null>("update_check");

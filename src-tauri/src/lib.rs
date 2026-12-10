@@ -5,6 +5,7 @@ mod net;
 mod sip;
 mod state;
 mod storage;
+mod store;
 mod update;
 
 use std::sync::{Arc, Mutex};
@@ -231,6 +232,7 @@ pub fn run() {
             commands::import_data,
             commands::exit_app,
             net::net_probe,
+            store::is_store_app,
             update::app_version,
             update::update_check,
             update::update_install,

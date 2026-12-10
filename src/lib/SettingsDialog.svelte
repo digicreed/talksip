@@ -6,10 +6,13 @@
 
   let {
     initial,
+    storeApp = false,
     onsave,
     onclose,
   }: {
     initial: Settings;
+    /** The Microsoft Store build: Windows owns startup and link handling. */
+    storeApp?: boolean;
     onsave: (settings: Settings) => void;
     onclose: () => void;
   } = $props();
@@ -133,13 +136,17 @@
     <label class="check">
       <input type="checkbox" bind:checked={settings.alwaysOnTop} /> Always on top
     </label>
-    <label class="check">
-      <input type="checkbox" bind:checked={settings.runAtStartup} /> Start with Windows, in the tray
-    </label>
+    {#if storeApp}
+      <p>To start Talk SIP with Windows or open phone links with it, use Windows Settings → Apps (Startup, and Default apps).</p>
+    {:else}
+      <label class="check">
+        <input type="checkbox" bind:checked={settings.runAtStartup} /> Start with Windows, in the tray
+      </label>
 
-    <label class="check">
-      <input type="checkbox" bind:checked={settings.handleLinks} /> Open phone links (tel:, sip:) with Talk SIP
-    </label>
+      <label class="check">
+        <input type="checkbox" bind:checked={settings.handleLinks} /> Open phone links (tel:, sip:) with Talk SIP
+      </label>
+    {/if}
     <label class="check">
       <input type="checkbox" bind:checked={settings.presence} /> Show whether contacts are online
     </label>

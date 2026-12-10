@@ -287,8 +287,10 @@ pub fn codecs(state: State<'_, AppState>) -> SipResult<Vec<Codec>> {
 #[tauri::command]
 pub fn settings_get(app: AppHandle, state: State<'_, AppState>) -> SipResult<Settings> {
     let mut settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    settings.run_at_startup = app.autolaunch().is_enabled().unwrap_or(false);
-    settings.handle_links = links::is_registered();
+    // In the Store build Windows owns both of these.
+    let packaged = crate::store::is_packaged();
+    settings.run_at_startup = !packaged && app.autolaunch().is_enabled().unwrap_or(false);
+    settings.handle_links = !packaged && links::is_registered();
     Ok(settings)
 }
 
@@ -304,7 +306,8 @@ fn apply_settings(app: &AppHandle, state: &AppState, settings: Settings) -> SipR
     }
 
     let autolaunch = app.autolaunch();
-    if autolaunch.is_enabled().unwrap_or(false) != settings.run_at_startup {
+    let packaged = crate::store::is_packaged();
+    if !packaged && autolaunch.is_enabled().unwrap_or(false) != settings.run_at_startup {
         let result = if settings.run_at_startup {
             autolaunch.enable()
         } else {
@@ -312,7 +315,7 @@ fn apply_settings(app: &AppHandle, state: &AppState, settings: Settings) -> SipR
         };
         result.map_err(|e| format!("Could not change the startup setting: {e}"))?;
     }
-    if links::is_registered() != settings.handle_links {
+    if !packaged && links::is_registered() != settings.handle_links {
         links::set_registered(settings.handle_links)?;
     }
 

@@ -129,6 +129,7 @@
   let showAccounts = $state(false);
   let showShortcuts = $state(false);
   let version = $state("");
+  let storeApp = $state(false);
   let update = $state<sip.UpdateInfo | null>(null);
   let updating = $state(false);
   /** The account being edited, null for a new one, undefined when closed. */
@@ -327,6 +328,7 @@
     accounts = (await sip.accountsGet()).map((a) => ({ ...a, password: "" }));
     await registerAll();
     version = await sip.appVersion();
+    storeApp = await sip.isStoreApp();
     // A quiet check at startup; being offline is not worth an error.
     if (!import.meta.env.DEV) update = await sip.updateCheck().catch(() => null);
   }
@@ -668,9 +670,13 @@
         <button role="menuitemcheckbox" aria-checked={!!settings?.alwaysOnTop} disabled={!settings} onclick={() => menu(toggleAlwaysOnTop)}>
           Always on top <kbd>{settings?.alwaysOnTop ? "On" : "Off"}</kbd>
         </button>
-        <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(checkForUpdates)}>
-          Check for updates <kbd>{version}</kbd>
-        </button>
+        {#if storeApp}
+          <button role="menuitem" disabled title="Updated by the Microsoft Store">Version <kbd>{version}</kbd></button>
+        {:else}
+          <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(checkForUpdates)}>
+            Check for updates <kbd>{version}</kbd>
+          </button>
+        {/if}
         <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(exportData)}>Export…</button>
         <button role="menuitem" disabled={!sip.inTauri} onclick={() => menu(importData)}>Import…</button>
         <hr />
@@ -973,7 +979,7 @@
   />
 {/if}
 {#if showSettings && settings}
-  <SettingsDialog initial={settings} onsave={saveSettings} onclose={() => (showSettings = false)} />
+  <SettingsDialog initial={settings} {storeApp} onsave={saveSettings} onclose={() => (showSettings = false)} />
 {/if}
 
 <style>

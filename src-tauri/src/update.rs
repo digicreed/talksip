@@ -23,6 +23,10 @@ pub fn app_version(app: AppHandle) -> String {
 /// The newer version on offer, if there is one.
 #[tauri::command]
 pub async fn update_check(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    // The Microsoft Store updates its own copies.
+    if crate::store::is_packaged() {
+        return Ok(None);
+    }
     let update = app
         .updater()
         .map_err(describe)?
@@ -38,6 +42,9 @@ pub async fn update_check(app: AppHandle) -> Result<Option<UpdateInfo>, String> 
 /// Downloads the new version, runs its installer and restarts into it.
 #[tauri::command]
 pub async fn update_install(app: AppHandle) -> Result<(), String> {
+    if crate::store::is_packaged() {
+        return Err("This copy is updated by the Microsoft Store".into());
+    }
     let update = app
         .updater()
         .map_err(describe)?
