@@ -625,11 +625,12 @@ impl SipEngine for PjsipEngine {
                         &mut outputs,
                     )
                 };
-                // The same device shows up once per audio backend. The
-                // classic one keeps its plain name, so saved choices still
-                // match; the others say which backend they are.
+                // The same device shows up once per audio backend. Each
+                // system's main one (WMME on Windows) keeps its plain name,
+                // so saved choices still match; the others say which
+                // backend they are.
                 let (name, driver) = (field(&name), field(&driver));
-                let name = if driver == "WMME" {
+                let name = if ["WMME", "ALSA", "CoreAudio"].contains(&driver.as_str()) {
                     name
                 } else {
                     format!("{name} [{driver}]")

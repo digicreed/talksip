@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "linux": {
+      "deb": {
+        "depends": ["libasound2", "libgnutls30", "libuuid1", "libdbus-1-3", "libayatana-appindicator3-1"],
+        "section": "net",
+        "desktopTemplate": "linux/talksip.desktop"
+      }
+    }
+  }
+}

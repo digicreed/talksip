@@ -18,13 +18,20 @@ fn link_pjsip() {
     let prefix = env::var_os("PJSIP_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new("../third_party/pjsip-install").to_path_buf());
+    // The linker is handed these paths as they are, wherever it runs from.
+    // (Left alone on Windows, where the full form is a `\\?\` path.)
+    let prefix = match fs::canonicalize(&prefix) {
+        Ok(full) if env::var("CARGO_CFG_WINDOWS").is_err() => full,
+        _ => prefix,
+    };
     let pc_file = prefix.join("lib/pkgconfig/libpjproject.pc");
     println!("cargo::rerun-if-changed={}", pc_file.display());
 
     let Ok(pc) = fs::read_to_string(&pc_file) else {
         println!(
             "cargo::warning=PJSIP not found at {}; building with the mock SIP engine. \
-             Run scripts/build-pjsip.ps1 or set PJSIP_DIR.",
+             Run scripts/build-pjsip.ps1 (Windows) or scripts/build-pjsip.sh \
+             (Linux, macOS), or set PJSIP_DIR.",
             prefix.display()
         );
         return;
@@ -35,11 +42,13 @@ fn link_pjsip() {
         value
             .replace("${libdir}", &libdir.to_string_lossy())
             .replace("${includedir}", &prefix.join("include").to_string_lossy())
+            .replace("${exec_prefix}", &prefix.to_string_lossy())
+            .replace("${prefix}", &prefix.to_string_lossy())
     };
     let flags = |key: &str| -> Vec<String> {
         pc.lines()
             .find_map(|line| line.strip_prefix(key))
-            .map(|rest| rest.split_whitespace().map(expand).collect())
+            .map(|rest| split_flags(&expand(rest)))
             .unwrap_or_default()
     };
 
@@ -57,12 +66,44 @@ fn link_pjsip() {
     }
     shim.compile("talksip_pj");
 
-    // Libraries found in PJSIP's own directories are linked statically; the
-    // rest (ws2_32, winmm, secur32, ...) are Windows system libraries.
     let link_flags: Vec<String> = flags("Libs:")
         .into_iter()
         .chain(flags("Libs.private:"))
         .collect();
+    if env::var("CARGO_CFG_WINDOWS").is_ok() {
+        link_windows(&link_flags);
+    } else {
+        link_unix(&link_flags);
+    }
+
+    println!("cargo::rustc-cfg=has_pjsip");
+}
+
+/// Splits a pkg-config line into flags. A path with spaces is quoted there.
+fn split_flags(line: &str) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    flags.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        flags.push(current);
+    }
+    flags
+}
+
+/// Libraries found in PJSIP's own directories are linked statically; the
+/// rest (ws2_32, winmm, secur32, ...) are Windows system libraries.
+fn link_windows(link_flags: &[String]) {
     let search_dirs: Vec<&str> = link_flags
         .iter()
         .filter_map(|flag| flag.strip_prefix("-L"))
@@ -77,6 +118,23 @@ fn link_pjsip() {
         let kind = if bundled { "static" } else { "dylib" };
         println!("cargo::rustc-link-lib={kind}={lib}");
     }
+}
 
-    println!("cargo::rustc-cfg=has_pjsip");
+/// On Linux and macOS the flags go to the linker as PJSIP wrote them, after
+/// the shim that needs them: `-l` picks the static PJSIP and Opus archives
+/// (nothing else is installed beside them) and the shared system libraries
+/// (ALSA and GnuTLS on Linux), and `-framework` the macOS ones. GNU ld
+/// reads archives once and in order, and PJSIP's libraries refer to each
+/// other, so there they are grouped.
+fn link_unix(link_flags: &[String]) {
+    let group = env::var("CARGO_CFG_TARGET_VENDOR").is_ok_and(|vendor| vendor != "apple");
+    if group {
+        println!("cargo::rustc-link-arg=-Wl,--start-group");
+    }
+    for flag in link_flags {
+        println!("cargo::rustc-link-arg={flag}");
+    }
+    if group {
+        println!("cargo::rustc-link-arg=-Wl,--end-group");
+    }
 }

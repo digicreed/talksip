@@ -86,6 +86,41 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// macOS delivers a clicked phone link as an event, which can arrive before
+/// the app has finished starting; it waits here until `setup` collects it.
+#[cfg(target_os = "macos")]
+static EARLY_LINK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Hands a clicked phone link to the UI, or keeps it for the UI to collect
+/// when it is not up yet.
+#[cfg(target_os = "macos")]
+fn open_links(app: &AppHandle, urls: &[tauri::Url]) {
+    use std::sync::atomic::Ordering;
+
+    let Some(target) = urls
+        .iter()
+        .find_map(|url| links::parse_dial_link(url.as_str()))
+    else {
+        return;
+    };
+    match app.try_state::<AppState>() {
+        Some(state) if state.ui_ready.load(Ordering::Relaxed) => {
+            show_main_window(app);
+            let _ = app.emit(DIAL_EVENT, target);
+        }
+        Some(state) => {
+            if let Ok(mut pending) = state.pending_dial.lock() {
+                *pending = Some(target);
+            }
+        }
+        None => {
+            if let Ok(mut early) = EARLY_LINK.lock() {
+                *early = Some(target);
+            }
+        }
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Talk SIP", true, None::<&str>)?;
     let exit = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
@@ -123,7 +158,7 @@ pub fn run() {
         // two instances would fight over the SIP account.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             show_main_window(app);
-            // The second launch may have been Windows opening a phone link.
+            // The second launch may have been the system opening a phone link.
             if let Some(target) = args.iter().find_map(|arg| links::parse_dial_link(arg)) {
                 let _ = app.emit(DIAL_EVENT, target);
             }
@@ -184,6 +219,12 @@ pub fn run() {
                     .skip(1)
                     .find_map(|arg| links::parse_dial_link(&arg));
             }
+            #[cfg(target_os = "macos")]
+            if let (Ok(mut pending), Ok(mut early)) = (state.pending_dial.lock(), EARLY_LINK.lock())
+                && early.is_some()
+            {
+                *pending = early.take();
+            }
             app.manage(state);
             build_tray(app.handle())?;
             Ok(())
@@ -239,11 +280,17 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Talk SIP")
-        .run(|app, event| {
-            if let RunEvent::Exit = event
-                && let Ok(mut engine) = app.state::<AppState>().engine.lock()
-            {
-                engine.shutdown();
+        .run(|app, event| match event {
+            RunEvent::Exit => {
+                if let Ok(mut engine) = app.state::<AppState>().engine.lock() {
+                    engine.shutdown();
+                }
             }
+            #[cfg(target_os = "macos")]
+            RunEvent::Opened { urls } => open_links(app, &urls),
+            // Clicking the Dock icon brings back a window closed to the tray.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => show_main_window(app),
+            _ => {}
         });
 }
