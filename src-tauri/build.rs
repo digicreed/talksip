@@ -136,5 +136,26 @@ fn link_unix(link_flags: &[String]) {
     }
     if group {
         println!("cargo::rustc-link-arg=-Wl,--end-group");
+    } else {
+        link_clang_runtime();
+    }
+}
+
+/// PJSIP's Objective-C code asks which macOS it is running on (`@available`),
+/// through a helper in the compiler's own runtime library. Rust links
+/// without the compiler's default libraries, so it is named here.
+fn link_clang_runtime() {
+    let resource_dir = std::process::Command::new("clang")
+        .arg("-print-resource-dir")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    let runtime = resource_dir.map(|dir| Path::new(&dir).join("lib/darwin/libclang_rt.osx.a"));
+    match runtime {
+        Some(runtime) if runtime.exists() => {
+            println!("cargo::rustc-link-arg={}", runtime.display());
+        }
+        _ => println!("cargo::warning=clang's runtime library was not found; linking may fail"),
     }
 }
