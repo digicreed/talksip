@@ -230,7 +230,8 @@ jobs:
       # Opens the disk image the way a user would and checks what is inside.
       - name: Check the app
         run: |
-          hdiutil attach out/*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg"
+          # The "Y" answers a licence prompt, should the image ever carry one.
+          echo Y | PAGER=cat hdiutil attach out/*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg"
           mkdir -p "$RUNNER_TEMP/installed"
           cp -R "$RUNNER_TEMP/dmg/Talk SIP.app" "$RUNNER_TEMP/installed/"
           hdiutil detach "$RUNNER_TEMP/dmg"
