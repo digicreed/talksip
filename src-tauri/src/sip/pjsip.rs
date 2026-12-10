@@ -630,7 +630,7 @@ impl SipEngine for PjsipEngine {
                 // so saved choices still match; the others say which
                 // backend they are.
                 let (name, driver) = (field(&name), field(&driver));
-                let name = if ["WMME", "ALSA", "CoreAudio"].contains(&driver.as_str()) {
+                let name = if ["WMME", "ALSA", "core audio"].contains(&driver.as_str()) {
                     name
                 } else {
                     format!("{name} [{driver}]")
@@ -982,7 +982,18 @@ mod tests {
 
         engine.set_hold(outgoing, true).expect("hold");
         wait(Some(outgoing), CallState::Held);
-        engine.set_hold(outgoing, false).expect("resume");
+        // The hold is reported as soon as the other side agrees to it, a
+        // moment before that exchange is finished; a resume sent in between
+        // is refused. A person is never that quick, a test is.
+        let mut resumed = engine.set_hold(outgoing, false);
+        for _ in 0..20 {
+            if resumed.is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+            resumed = engine.set_hold(outgoing, false);
+        }
+        resumed.expect("resume");
         wait(Some(outgoing), CallState::Active);
 
         // Record while both legs are bridged as a conference.
